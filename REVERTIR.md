@@ -103,6 +103,7 @@ ya existían y que se encontraron al validar.
 | `lib/cms.js`: `.neq("status", "discontinued")` en el conteo de paquetes | Replica la política RLS `Public read available inventory`. Sin él, un paquete descontinuado al que se olvide quitar `is_published` se cuenta y el botón "View packages (N)" miente. Es correcto con y sin adaptador. |
 | `components/.../VenezuelaDestinations.js`: iconos `Plane` y `Building2` | Faltaban en `categoryIcons`. La categoría "International Destinations" usa `Plane` y mostraba un círculo vacío **desde antes de la contingencia**. |
 | `lib/db/pg/restShim.js`: candidato de clave foránea por alias | Permite resolver `category:destination_categories(...)`, cuya FK es `category_id`. Solo añade un candidato al final; no altera los embeds que ya funcionaban. Si el adaptador se borra entero, se va con él. |
+| `lib/actions/authenticateActions.js`: mensaje genérico ante fallos del proveedor | La pantalla de acceso mostraba al visitante el texto crudo de Supabase, con la palabra "violations" y una instrucción de pagar. Cualquier caída futura (502, 503, mantenimiento) filtraría lo mismo. Los errores de credenciales (400/401) siguen mostrándose igual. |
 
 El helper `createCmsReadClient()` **se desactiva solo**: sin
 `PG_FALLBACK_ENABLED` vuelve a `createClient()`. Quitarlo del código es
