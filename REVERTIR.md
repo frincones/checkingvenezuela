@@ -43,6 +43,13 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 
 - `200` → la restricción se levantó. Continuar.
 - `402` → sigue activa. **No revertir todavía.**
+- `401` → la clave no se cargó; **no** significa que la restricción siga puesta.
+  La variable que lee la aplicación es `NEXT_PUBLIC_SUPABASE_ANON_KEY`
+  (`lib/db/supabase/{client,server,middleware}.js`) y está definida en Vercel,
+  no en `.env.local`. El `.env.local` trae un
+  `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` que **ningún fichero lee**: para
+  ejecutar este comando en local hay que exportar primero la clave buena
+  (`vercel env pull`).
 
 ## PASO 2 — Quitar las variables de entorno
 
