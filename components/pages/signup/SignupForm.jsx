@@ -4,7 +4,6 @@ import { Input } from "@/components/local-ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { SubmitBtn } from "@/components/local-ui/SubmitBtn";
 import Link from "next/link";
-import { AuthenticateWith } from "@/components/local-ui/authenticateWith";
 import { ErrorMessage } from "@/components/local-ui/errorMessage";
 import { SuccessMessage } from "@/components/local-ui/successMessage";
 import { signUpAction } from "@/lib/actions";
@@ -136,7 +135,6 @@ export function SignupForm() {
           {routes.login.title}
         </Link>
       </div>
-      <AuthenticateWith message={"Or signup with"} />
     </div>
   );
 }
