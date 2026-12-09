@@ -5,6 +5,61 @@
 > deja de funcionar por sí solo (caducidad incorporada), pero los archivos y las
 > variables siguen ahí y hay que limpiarlos.
 
+## ESTADO DE LA REVERSION — 2026-12-08
+
+La restriccion se levanto: los cinco servicios de Supabase estan
+`ACTIVE_HEALTHY`, Auth responde y Storage sirve. Esto es lo que ya se hizo y lo
+que queda.
+
+| Paso | Estado | Nota |
+|---|---|---|
+| PASO 1 comprobar Supabase | **hecho** | 200 en PostgREST con la `ANON_KEY` real de produccion |
+| PASO 4-BIS devolver las imagenes | **hecho** | 70 filas revertidas en una transaccion. 0 apuntan ya a `/cms-rescate/`. Las 228 URLs originales de Storage responden 200 |
+| PASO 2 quitar las variables | **hecho en Vercel** | 24 variables borradas (8 x production/preview/development). **Falta el despliegue**: Vercel no aplica el cambio hasta que se construye de nuevo |
+| Cron de `vercel.json` | **hecho** | entrada `crons` eliminada |
+| `temp-forward-emails.yml` | **hecho** | eliminado. Se comprobo que la ingesta de correo al CRM nunca se detuvo, asi que el reenvio a Gmail ya no hacia falta |
+| `backup.yml` | **hecho** | repartido en diario (base, ~3,4 MB) y domingos (+ Storage, 198 MB). Ver abajo |
+| PASO 6 recuperar adjuntos | **innecesario** | 0 correos con `storage_path` nulo o error de ingesta entre el 27-nov y hoy. No se perdio ningun adjunto |
+| PASO 2 en `.env.local` | pendiente | ojo: `scripts/email/reingest.mjs` lee `SUPABASE_DB_*` de ahi y se conserva |
+| PASO 3 borrar ficheros | pendiente | hacerlo en **un solo commit** con el PASO 4: el orden del runbook deja el repo sin compilar entre ambos |
+| PASO 4 revertir el codigo | pendiente | |
+| PASO 5 `npm uninstall pg` | pendiente | despues de borrar `lib/db/pg/` |
+| Borrar `public/cms-rescate/` | pendiente | en un despliegue **posterior** al que devuelve las URLs, no en el mismo |
+| Rotar credenciales | pendiente | ver la seccion de abajo |
+
+### Lo que NO era la causa raiz
+
+El arreglo del buzon (`dd69642`) **no reduce el egress**: recorta el cuerpo de
+los correos en el servidor de Next, *despues* de que Supabase ya envio los
+bytes. El consumidor dominante era `backup.yml`, medido el 2026-12-08:
+
+```
+Storage                198,3 MB x 30 dias = 5,81 GB/mes
+Volcado de la base      35,0 MB x 30 dias = 1,05 GB/mes
+                                     total  6,86 GB/mes   cuota 5,5 GB
+```
+
+De los 35,0 MB del volcado, **31,6 MB eran las tablas `obs_*`** del propio
+monitor (el 90%), que crecen 5.664 filas al dia por un `pg_cron` cada 30
+minutos. Leads, cotizaciones, correos y CMS caben en 3,4 MB.
+
+Corregido: `--exclude-table-data='public.obs_*'` y Storage solo los domingos.
+Queda en **0,93 GB/mes, el 17% de la cuota**.
+
+### Averia abierta: el backup no funciona
+
+`backup.yml` falla desde el 2026-11-28 (8 ejecuciones) en el paso 5,
+`Dump Postgres`, antes de llegar a Storage. `keepalive.yml` falla desde el
+2026-11-29. **No hay copia de seguridad valida desde el 2026-11-27.**
+
+Los dos fijan `PGPORT: '5432'` (pooler de sesion) y la API de gestion de
+Supabase solo reporta el pooler en **6543, `pool_mode: transaction`**. Es la
+causa comun mas probable, pero **no esta confirmada**: hace falta leer el log de
+Actions o lanzar el workflow a mano. No se cambio el puerto a ciegas porque
+`pg_dump` sobre un pooler en modo transaccion tampoco es fiable.
+
+---
+
 ## Qué pasó
 
 El 27 de noviembre de 2026 Supabase aplicó la restricción `exceed_egress_quota`
@@ -43,6 +98,13 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 
 - `200` → la restricción se levantó. Continuar.
 - `402` → sigue activa. **No revertir todavía.**
+- `401` → la clave no se cargó; **no** significa que la restricción siga puesta.
+  La variable que lee la aplicación es `NEXT_PUBLIC_SUPABASE_ANON_KEY`
+  (`lib/db/supabase/{client,server,middleware}.js`) y está definida en Vercel,
+  no en `.env.local`. El `.env.local` trae un
+  `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` que **ningún fichero lee**: para
+  ejecutar este comando en local hay que exportar primero la clave buena
+  (`vercel env pull`).
 
 ## PASO 2 — Quitar las variables de entorno
 
@@ -103,6 +165,7 @@ ya existían y que se encontraron al validar.
 | `lib/cms.js`: `.neq("status", "discontinued")` en el conteo de paquetes | Replica la política RLS `Public read available inventory`. Sin él, un paquete descontinuado al que se olvide quitar `is_published` se cuenta y el botón "View packages (N)" miente. Es correcto con y sin adaptador. |
 | `components/.../VenezuelaDestinations.js`: iconos `Plane` y `Building2` | Faltaban en `categoryIcons`. La categoría "International Destinations" usa `Plane` y mostraba un círculo vacío **desde antes de la contingencia**. |
 | `lib/db/pg/restShim.js`: candidato de clave foránea por alias | Permite resolver `category:destination_categories(...)`, cuya FK es `category_id`. Solo añade un candidato al final; no altera los embeds que ya funcionaban. Si el adaptador se borra entero, se va con él. |
+| `lib/actions/authenticateActions.js`: mensaje genérico ante fallos del proveedor | La pantalla de acceso mostraba al visitante el texto crudo de Supabase, con la palabra "violations" y una instrucción de pagar. Cualquier caída futura (502, 503, mantenimiento) filtraría lo mismo. Los errores de credenciales (400/401) siguen mostrándose igual. |
 
 El helper `createCmsReadClient()` **se desactiva solo**: sin
 `PG_FALLBACK_ENABLED` vuelve a `createClient()`. Quitarlo del código es

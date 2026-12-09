@@ -28,9 +28,14 @@
  *   node scripts/rescate/aplicar-urls-locales.mjs --revertir
  *
  * USO
- *   node scripts/rescate/aplicar-urls-locales.mjs --simulacro   (no escribe)
+ *   node scripts/rescate/aplicar-urls-locales.mjs --simulacro              (no escribe)
  *   node scripts/rescate/aplicar-urls-locales.mjs
+ *   node scripts/rescate/aplicar-urls-locales.mjs --revertir --simulacro   (no escribe)
  *   node scripts/rescate/aplicar-urls-locales.mjs --revertir
+ *
+ * `--simulacro` vale para las dos direcciones. La reversion va en una sola
+ * transaccion y omite las filas que ya no apuntan a /cms-rescate/, para no
+ * pisar ediciones hechas por el CMS despues del rescate.
  */
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import pg from "pg";
@@ -68,23 +73,89 @@ const OBJETIVO = [
 await c.connect();
 
 // ---------------------------------------------------------------- REVERTIR --
+//
+// TRES GARANTIAS, anadidas al validar el plan de reversion:
+//
+//   1. `--simulacro` TAMBIEN aplica aqui. Antes no: esta rama escribia las 70
+//      filas y salia con process.exit(0) sin mirar la bandera, de modo que
+//      `--revertir --simulacro` tocaba produccion igual. Era la unica forma de
+//      ensayar la reversion y no ensayaba nada.
+//
+//   2. TRANSACCION. Los UPDATE van dentro de BEGIN/COMMIT. Sin ella, un corte
+//      de red a mitad dejaba una parte de las filas apuntando a /cms-rescate/ y
+//      otra a Supabase, sin forma de saber cuales.
+//
+//   3. NO PISAR EDICIONES POSTERIORES. Si alguien edito una de estas filas por
+//      el CMS despues del rescate, su valor actual ya no contiene
+//      "/cms-rescate/". Restaurar el respaldo ahi borraria ese trabajo, asi que
+//      la fila se omite y se avisa.
 if (revertir) {
   if (!existsSync(RESPALDO)) {
     console.error(`[rescate] No existe ${RESPALDO}. Sin respaldo no se revierte nada.`);
     process.exit(1);
   }
   const resp = JSON.parse(readFileSync(RESPALDO, "utf8"));
-  console.log(`[rescate] Restaurando ${resp.filas.length} filas...`);
-  let n = 0;
-  for (const f of resp.filas) {
-    const val = f.tipo === "text" ? f.antes : JSON.stringify(f.antes);
-    await c.query(`UPDATE "${f.tabla}" SET "${f.columna}" = $1::${f.tipo} WHERE id = $2`, [
-      val,
-      f.id,
-    ]);
-    n++;
+  console.log(
+    simulacro
+      ? `[rescate] SIMULACRO de reversion: no se escribe nada. ${resp.filas.length} filas en el respaldo
+`
+      : `[rescate] Revirtiendo ${resp.filas.length} filas dentro de una transaccion...
+`
+  );
+
+  const porTabla = new Map();
+  let restauradas = 0;
+  const omitidas = [];
+
+  if (!simulacro) await c.query("BEGIN");
+  try {
+    for (const f of resp.filas) {
+      // Estado actual de la fila, para no pisar una edicion posterior.
+      const act = await c.query(`select "${f.columna}" v from "${f.tabla}" where id = $1`, [f.id]);
+      if (act.rows.length === 0) {
+        omitidas.push(`${f.tabla}.${f.columna} id=${f.id} (la fila ya no existe)`);
+        continue;
+      }
+      const txtActual = f.tipo === "text" ? act.rows[0].v : JSON.stringify(act.rows[0].v);
+      if (!txtActual || !txtActual.includes("/cms-rescate/")) {
+        omitidas.push(`${f.tabla}.${f.columna} id=${f.id} (ya no apunta al rescate)`);
+        continue;
+      }
+
+      if (!simulacro) {
+        const val = f.tipo === "text" ? f.antes : JSON.stringify(f.antes);
+        await c.query(`UPDATE "${f.tabla}" SET "${f.columna}" = $1::${f.tipo} WHERE id = $2`, [
+          val,
+          f.id,
+        ]);
+      }
+      const k = `${f.tabla}.${f.columna}`;
+      porTabla.set(k, (porTabla.get(k) || 0) + 1);
+      restauradas++;
+    }
+    if (!simulacro) await c.query("COMMIT");
+  } catch (e) {
+    if (!simulacro) await c.query("ROLLBACK");
+    console.error(`
+[rescate] ERROR: ${e.message}`);
+    console.error("[rescate] ROLLBACK hecho. La base queda como estaba, sin cambios a medias.");
+    await c.end();
+    process.exit(1);
   }
-  console.log(`[rescate] Restauradas ${n} filas. Las URLs vuelven a apuntar a Supabase.`);
+
+  for (const [k, v] of porTabla) console.log(`  ${k.padEnd(28)} ${v} filas`);
+  if (omitidas.length) {
+    console.log(`
+[rescate] ${omitidas.length} filas OMITIDAS a proposito:`);
+    for (const o of omitidas) console.log(`  - ${o}`);
+  }
+  console.log(
+    simulacro
+      ? `
+[rescate] SIMULACRO: se revertirian ${restauradas} filas. Nada escrito.`
+      : `
+[rescate] Revertidas ${restauradas} filas. Las URLs vuelven a apuntar a Supabase.`
+  );
   await c.end();
   process.exit(0);
 }

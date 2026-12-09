@@ -11,10 +11,30 @@ name: Daily Backup
 # - Keep the oldest release of each month   → monthly granularity, cap 1 year.
 # - Delete anything older than 365 days.
 # Net: ~18 releases stored, ~5.5 GB after 1 year.
+#
+# EGRESS: POR QUE HAY DOS CADENCIAS (anadido el 2026-12-08)
+# El 2026-11-27 Supabase restringio el proyecto por exceder la cuota de egress
+# del plan Free (6,65 GB de 5,5 GB). Medido el 2026-12-08, este workflow era el
+# consumidor dominante: `rclone sync` corre sobre un runner limpio, asi que
+# descargaba los 198,3 MB de Storage COMPLETOS cada dia. 198,3 MB x 30 =
+# 5,81 GB/mes, es decir la cuota entera solo en copias de seguridad.
+#
+# Por eso el trabajo se parte en dos:
+#   - diario   (37 5 * * *): base, usuarios y configuracion de Vercel. ~3,4 MB.
+#   - domingos (37 6 * * 0): lo anterior MAS los 198 MB de Storage.
+# Total: ~0,93 GB/mes, el 17% de la cuota. Los datos que duelen de verdad
+# (leads, cotizaciones, correos, usuarios) siguen con copia DIARIA; en el peor
+# caso se pierden hasta 7 dias de imagenes o PDFs nuevos.
 on:
   schedule:
     - cron: '37 5 * * *'
+    - cron: '37 6 * * 0'
   workflow_dispatch:
+    inputs:
+      incluir_storage:
+        description: 'true = sincronizar tambien Storage (198 MB de egress)'
+        required: false
+        default: 'false'
   repository_dispatch:
     types: [trigger-backup]
 
@@ -63,6 +83,23 @@ jobs:
           mkdir -p out/db out/storage out/vercel
           echo "Backup stamp: $STAMP"
 
+      # Storage son 198 MB de egress por pasada. Solo se sincroniza en la
+      # ejecucion de los domingos, cuando se pide a mano, o cuando lo dispara
+      # un sistema externo (que se asume deliberado).
+      - name: Decidir si esta pasada incluye Storage
+        run: |
+          set -euo pipefail
+          SCHED='${{ github.event.schedule }}'
+          MANUAL='${{ github.event.inputs.incluir_storage }}'
+          if [ "$SCHED" = "37 6 * * 0" ] || [ "$MANUAL" = "true" ] \
+             || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            echo "STORAGE=yes" >> "$GITHUB_ENV"
+            echo "Esta pasada SI sincroniza Storage (~198 MB de egress)."
+          else
+            echo "STORAGE=no" >> "$GITHUB_ENV"
+            echo "Esta pasada NO sincroniza Storage. Solo base + usuarios + Vercel."
+          fi
+
       - name: Dump Postgres (schema + data via Session Pooler)
         env:
           PGHOST: ${{ secrets.SUPABASE_DB_HOST }}
@@ -85,9 +122,17 @@ jobs:
             -f out/db/schema-$STAMP.sql
 
           # Pass 3 — data for public + storage (custom format).
+          # Las tablas obs_* son telemetria del propio monitor: 31,6 MB de los
+          # 35,0 MB que viajaban por el cable, el 90% del volcado, y crecen
+          # 5.664 filas al dia por un pg_cron cada 30 minutos. Es dato derivado
+          # que se regenera solo, asi que se excluyen SUS FILAS pero no su
+          # definicion: con --exclude-table-data un restore recrea las tablas
+          # vacias y el monitor vuelve a llenarlas. Sin ellas el volcado baja a
+          # 3,4 MB, que es lo que ocupan leads, cotizaciones, correos y CMS.
           pg_dump \
             --schema=public \
             --schema=storage \
+            --exclude-table-data='public.obs_*' \
             -Fc --no-owner --no-privileges \
             -f out/db/data-$STAMP.dump
 
@@ -153,6 +198,7 @@ jobs:
           du -h "$OUT"
 
       - name: Configure rclone for Supabase S3
+        if: env.STORAGE == 'yes'
         run: |
           mkdir -p ~/.config/rclone
           cat > ~/.config/rclone/rclone.conf <<EOF
@@ -167,6 +213,7 @@ jobs:
           EOF
 
       - name: Sync ALL Storage buckets (auto-discover)
+        if: env.STORAGE == 'yes'
         run: |
           set -euo pipefail
           mkdir -p out/storage
@@ -263,10 +310,20 @@ jobs:
           set -euo pipefail
           # Install gh CLI (always-current)
           type -p gh >/dev/null || (sudo apt-get install -y -qq gh)
+          # El titulo dice si la copia trae Storage. El nombre del TAG no cambia:
+          # la rotacion lo parsea con una expresion regular estricta
+          # (`backup-YYYYMMDD-HHMM`) y cualquier sufijo la romperia.
+          if [ "$STORAGE" = "yes" ]; then
+            TITULO="Backup $STAMP (completo: base + Storage)"
+            ALCANCE="INCLUYE todos los buckets de Storage."
+          else
+            TITULO="Backup $STAMP (solo base, sin Storage)"
+            ALCANCE="NO incluye Storage: para imagenes, PDFs y adjuntos hay que ir a la copia completa del domingo mas cercano."
+          fi
           gh release create "backup-$STAMP" backup-$STAMP.tgz.age \
             --repo frincones/backups-checkingvenezuela \
-            --title "Backup $STAMP" \
-            --notes "Encrypted with age. Components: pg_dump (public+storage schema/data) + auth.users JSON via Admin API + all Storage buckets + Vercel env vars + Vercel project/domains metadata. Retention: last 7 days + 1 per month (cap 1 year)."
+            --title "$TITULO" \
+            --notes "Encrypted with age. $ALCANCE Components: pg_dump (public+storage schema; data sin las tablas obs_* de telemetria) + auth.users JSON via Admin API + Vercel env vars + Vercel project/domains metadata. Retention: last 7 days + 1 per month (cap 1 year)."
 
       - name: Rotate — tiered retention (7 days daily + monthly, cap 1 year)
         env:
