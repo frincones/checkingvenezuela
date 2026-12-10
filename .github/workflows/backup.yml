@@ -312,69 +312,6 @@ jobs:
           echo "Usuarios copiados: $(jq '.users | length' "$OUT")"
           du -h "$OUT"
 
-      # ------------------------------------------------------------------
-      # Hasta ahora el workflow subia lo que hubiera salido del volcado sin
-      # mirarlo. Un volcado truncado o vacio se habria guardado como copia
-      # buena y nadie se habria enterado hasta el dia de restaurar. Estas
-      # comprobaciones paran la ejecucion antes de subir nada.
-      # ------------------------------------------------------------------
-      - name: Comprobar que la copia sirve para restaurar
-        run: |
-          set -euo pipefail
-          FALLOS=0
-          aviso() { echo "  FALLA  $1"; FALLOS=$((FALLOS+1)); }
-          bien()  { echo "  ok     $1"; }
-
-          # 1. El esquema tiene estructura de verdad.
-          TABLAS=$(grep -c '^CREATE TABLE' "out/db/schema-$STAMP.sql" || true)
-          if [ "$TABLAS" -ge 40 ]; then bien "esquema con $TABLAS CREATE TABLE"
-          else aviso "el esquema solo tiene $TABLAS CREATE TABLE (se esperaban 40 o mas)"; fi
-
-          # 2. El archivo de datos es un volcado valido y legible.
-          if pg_restore --list "out/db/data-$STAMP.dump" > /tmp/toc.txt 2>/tmp/toc.err; then
-            bien "pg_restore --list abre el volcado sin errores"
-          else
-            aviso "pg_restore no puede leer el volcado: $(head -2 /tmp/toc.err | tr '\n' ' ')"
-          fi
-
-          # 3. Las tablas que de verdad duelen llevan datos dentro.
-          CRITICAS="leads quotations vouchers emails profiles tourism_providers destinations blog_posts mailboxes service_inventory"
-          for t in $CRITICAS; do
-            if grep -qE "TABLE DATA public $t( |$)" /tmp/toc.txt; then bien "datos de $t presentes"
-            else aviso "FALTAN los datos de la tabla $t"; fi
-          done
-
-          # 4. Los usuarios estan y el JSON es valido.
-          # Con python3, no con jq, para poder distinguir "cero usuarios" de
-          # "el archivo no se puede leer": son averias distintas y la segunda
-          # no debe disfrazarse de la primera.
-          USUARIOS=$(python3 -c \
-            "import json,sys; print(len(json.load(open(sys.argv[1],encoding='utf-8'))['users']))" \
-            "out/db/auth-users-$STAMP.json" 2>/dev/null || echo ilegible)
-          if [ "$USUARIOS" = "ilegible" ]; then
-            aviso "el JSON de usuarios de auth no se puede leer o no tiene la clave 'users'"
-          elif [ "$USUARIOS" -ge 1 ]; then
-            bien "$USUARIOS usuarios de auth copiados"
-          else
-            aviso "el JSON de usuarios es valido pero esta vacio"
-          fi
-
-          # 5. Si tocaba Storage, tiene que haber bajado algo.
-          if [ "$STORAGE" = "yes" ]; then
-            BYTES=$(du -sb out/storage/ | cut -f1)
-            if [ "$BYTES" -ge 1000000 ]; then bien "Storage: $(du -sh out/storage/ | cut -f1)"
-            else aviso "Storage solo trajo $BYTES bytes; se esperaban del orden de 198 MB"; fi
-          else
-            bien "Storage no tocaba en esta pasada"
-          fi
-
-          echo
-          if [ "$FALLOS" -gt 0 ]; then
-            echo "$FALLOS comprobacion(es) fallidas: NO se sube una copia que no sirve."
-            exit 1
-          fi
-          echo "La copia esta completa y es restaurable."
-
       - name: Configurar rclone para el S3 de Supabase
         if: env.STORAGE == 'yes'
         run: |
@@ -463,6 +400,76 @@ jobs:
             echo "AVISO: no se pudieron traer los dominios de la cuenta"
 
           ls -la "$GITHUB_WORKSPACE/out/vercel/" || true
+
+      # ------------------------------------------------------------------
+      # Hasta ahora el workflow subia lo que hubiera salido del volcado sin
+      # mirarlo. Un volcado truncado o vacio se habria guardado como copia
+      # buena y nadie se habria enterado hasta el dia de restaurar. Estas
+      # comprobaciones paran la ejecucion antes de subir nada.
+      #
+      # ESTE PASO VA JUSTO ANTES DE EMPAQUETAR, Y NO ANTES. No moverlo
+      # arriba: comprueba `out/storage/`, que no existe hasta que corre la
+      # sincronizacion de Storage. En el run #189 estaba colocado antes de
+      # esa sincronizacion y tumbo una copia que era correcta, avisando de
+      # "Storage solo trajo 0 bytes" cuando lo unico que pasaba es que
+      # todavia no le habia tocado el turno.
+      # ------------------------------------------------------------------
+      - name: Comprobar que la copia sirve para restaurar
+        run: |
+          set -euo pipefail
+          FALLOS=0
+          aviso() { echo "  FALLA  $1"; FALLOS=$((FALLOS+1)); }
+          bien()  { echo "  ok     $1"; }
+
+          # 1. El esquema tiene estructura de verdad.
+          TABLAS=$(grep -c '^CREATE TABLE' "out/db/schema-$STAMP.sql" || true)
+          if [ "$TABLAS" -ge 40 ]; then bien "esquema con $TABLAS CREATE TABLE"
+          else aviso "el esquema solo tiene $TABLAS CREATE TABLE (se esperaban 40 o mas)"; fi
+
+          # 2. El archivo de datos es un volcado valido y legible.
+          if pg_restore --list "out/db/data-$STAMP.dump" > /tmp/toc.txt 2>/tmp/toc.err; then
+            bien "pg_restore --list abre el volcado sin errores"
+          else
+            aviso "pg_restore no puede leer el volcado: $(head -2 /tmp/toc.err | tr '\n' ' ')"
+          fi
+
+          # 3. Las tablas que de verdad duelen llevan datos dentro.
+          CRITICAS="leads quotations vouchers emails profiles tourism_providers destinations blog_posts mailboxes service_inventory"
+          for t in $CRITICAS; do
+            if grep -qE "TABLE DATA public $t( |$)" /tmp/toc.txt; then bien "datos de $t presentes"
+            else aviso "FALTAN los datos de la tabla $t"; fi
+          done
+
+          # 4. Los usuarios estan y el JSON es valido.
+          # Con python3, no con jq, para poder distinguir "cero usuarios" de
+          # "el archivo no se puede leer": son averias distintas y la segunda
+          # no debe disfrazarse de la primera.
+          USUARIOS=$(python3 -c \
+            "import json,sys; print(len(json.load(open(sys.argv[1],encoding='utf-8'))['users']))" \
+            "out/db/auth-users-$STAMP.json" 2>/dev/null || echo ilegible)
+          if [ "$USUARIOS" = "ilegible" ]; then
+            aviso "el JSON de usuarios de auth no se puede leer o no tiene la clave 'users'"
+          elif [ "$USUARIOS" -ge 1 ]; then
+            bien "$USUARIOS usuarios de auth copiados"
+          else
+            aviso "el JSON de usuarios es valido pero esta vacio"
+          fi
+
+          # 5. Si tocaba Storage, tiene que haber bajado algo.
+          if [ "$STORAGE" = "yes" ]; then
+            BYTES=$(du -sb out/storage/ | cut -f1)
+            if [ "$BYTES" -ge 1000000 ]; then bien "Storage: $(du -sh out/storage/ | cut -f1)"
+            else aviso "Storage solo trajo $BYTES bytes; se esperaban del orden de 198 MB"; fi
+          else
+            bien "Storage no tocaba en esta pasada"
+          fi
+
+          echo
+          if [ "$FALLOS" -gt 0 ]; then
+            echo "$FALLOS comprobacion(es) fallidas: NO se sube una copia que no sirve."
+            exit 1
+          fi
+          echo "La copia esta completa y es restaurable."
 
       - name: Empaquetar y cifrar con age
         env:
