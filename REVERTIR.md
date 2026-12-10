@@ -44,19 +44,58 @@ monitor (el 90%), que crecen 5.664 filas al dia por un `pg_cron` cada 30
 minutos. Leads, cotizaciones, correos y CMS caben en 3,4 MB.
 
 Corregido: `--exclude-table-data='public.obs_*'` y Storage solo los domingos.
-Queda en **0,93 GB/mes, el 17% de la cuota**.
+Quedo en **0,93 GB/mes, el 17% de la cuota**. Revisado otra vez el 2026-12-10:
+ahora la cadencia es semanal y Storage mensual, **0,21 GB/mes, el 3,8%**.
 
-### Averia abierta: el backup no funciona
+### Averia del backup: corregida el 2026-12-10
 
-`backup.yml` falla desde el 2026-11-28 (8 ejecuciones) en el paso 5,
-`Dump Postgres`, antes de llegar a Storage. `keepalive.yml` falla desde el
-2026-11-29. **No hay copia de seguridad valida desde el 2026-11-27.**
+`backup.yml` fallo **13 veces seguidas** entre el 2026-11-28 y el 2026-12-10,
+siempre en el volcado de Postgres, antes de llegar a Storage. `keepalive.yml`
+fallaba desde el 2026-11-29 en su `Ping the database`. **No hubo copia valida
+entre el 2026-11-27 y el 2026-12-10.**
 
-Los dos fijan `PGPORT: '5432'` (pooler de sesion) y la API de gestion de
-Supabase solo reporta el pooler en **6543, `pool_mode: transaction`**. Es la
-causa comun mas probable, pero **no esta confirmada**: hace falta leer el log de
-Actions o lanzar el workflow a mano. No se cambio el puerto a ciegas porque
-`pg_dump` sobre un pooler en modo transaccion tampoco es fiable.
+Que se descarto y que no:
+
+- La hipotesis anterior era el puerto: los dos fijaban `PGPORT: '5432'` y la
+  API de gestion solo reporta el pooler en 6543, `pool_mode: transaction`.
+  **Pierde fuerza**: un sondeo TCP del 2026-12-10 muestra que el 5432 acepta
+  conexiones con normalidad en `aws-1-us-east-1.pooler.supabase.com`.
+- La causa que encaja con las fechas es el **host**. El 2026-11-27 se anoto en
+  `.env.local` que `aws-0-us-east-1.pooler.supabase.com` responde
+  "Tenant or user not found" y que el proyecto pasó a `aws-1`. El backup dejo
+  de funcionar **al dia siguiente**, y la API de gestion confirma
+  `db_host: aws-1-us-east-1.pooler.supabase.com`. Todo apunta a que el secreto
+  `SUPABASE_DB_HOST` del repositorio quedo en el host viejo.
+- No se pudo confirmar leyendo el registro: la descarga de logs de Actions
+  exige permisos de administrador (HTTP 403).
+
+Como se corrigio, sin depender de acertar la causa:
+
+1. **La conexion se descubre en tiempo de ejecucion.** Se prueban los
+   candidatos conocidos (host del secreto, `aws-1`, `aws-0`; puertos 5432 y
+   6543; usuario del secreto, `postgres.<ref>` derivado del JWT, `postgres`) y
+   se usa el primero que conteste. El 5432 va primero porque `pg_dump`
+   necesita una sesion estable.
+2. **Los errores se clasifican.** El registro distingue "host o usuario
+   incorrectos" de "CONTRASENA INCORRECTA" y de "sin ruta de red", y si el
+   host que funciona no es el del secreto, lo dice y pide corregirlo.
+3. **La copia se comprueba antes de subirla.** `pg_restore --list` tiene que
+   abrir el volcado, el esquema tiene que traer 40 o mas `CREATE TABLE`, las
+   10 tablas criticas tienen que llevar datos y los usuarios de auth tienen
+   que estar. Si algo falla, no se sube: antes se subia sin mirar.
+4. **Los fallos avisan.** La averia de verdad no fue que fallara, sino que
+   fallara 13 veces sin que nadie se enterara. Ahora un fallo abre o comenta
+   una incidencia en el repositorio **privado** de copias y GitHub manda
+   correo.
+5. **La rotacion salio del YAML** a `.github/scripts/rotar-backups.py`, con
+   autoprueba (`--probar`, 8 comprobaciones) y protecciones nuevas: nunca se
+   borra la copia mas reciente, nunca la ultima **con Storage**, y con 10
+   copias o menos no se borra nada.
+
+Queda pendiente de Freddy: **corregir el secreto `SUPABASE_DB_HOST`** a
+`aws-1-us-east-1.pooler.supabase.com` en Settings > Secrets and variables >
+Actions. Con el descubrimiento automatico la copia funciona igual, pero
+conviene dejar de tirar de la red de seguridad en cada pasada.
 
 ---
 

@@ -1,34 +1,36 @@
-name: Daily Backup
+name: Backup
 
-# Daily cron + manual + external trigger.
-# - schedule: every day at 05:37 UTC (off the hour to dodge GH cron drift).
-# - workflow_dispatch: button in the Actions tab.
-# - repository_dispatch: hit POST /repos/{owner}/{repo}/dispatches from
-#   cron-job.org (free) for a reliable extra trigger.
+# CADENCIA (revisada el 2026-12-10)
+# ---------------------------------
+# Antes: base todos los dias + Storage los domingos. 0,93 GB/mes de egress.
+# Ahora: todo los DOMINGOS, y Storage solo el primer domingo de cada mes.
 #
-# Retention policy (see Final summary step):
-# - Keep ALL releases from the last 7 days  → daily granularity.
-# - Keep the oldest release of each month   → monthly granularity, cap 1 year.
-# - Delete anything older than 365 days.
-# Net: ~18 releases stored, ~5.5 GB after 1 year.
+#   semanal  (domingos)            base + usuarios + Vercel   ~3,4 MB
+#   mensual  (1er domingo del mes) lo anterior MAS Storage     ~198 MB
 #
-# EGRESS: POR QUE HAY DOS CADENCIAS (anadido el 2026-12-08)
-# El 2026-11-27 Supabase restringio el proyecto por exceder la cuota de egress
-# del plan Free (6,65 GB de 5,5 GB). Medido el 2026-12-08, este workflow era el
-# consumidor dominante: `rclone sync` corre sobre un runner limpio, asi que
-# descargaba los 198,3 MB de Storage COMPLETOS cada dia. 198,3 MB x 30 =
-# 5,81 GB/mes, es decir la cuota entera solo en copias de seguridad.
+# Cuenta: 4,3 x 3,4 MB + 1 x 198,3 MB = ~213 MB/mes, el 3,8% de la cuota de
+# 5,5 GB del plan Free. Antes era el 17%.
 #
-# Por eso el trabajo se parte en dos:
-#   - diario   (37 5 * * *): base, usuarios y configuracion de Vercel. ~3,4 MB.
-#   - domingos (37 6 * * 0): lo anterior MAS los 198 MB de Storage.
-# Total: ~0,93 GB/mes, el 17% de la cuota. Los datos que duelen de verdad
-# (leads, cotizaciones, correos, usuarios) siguen con copia DIARIA; en el peor
-# caso se pierden hasta 7 dias de imagenes o PDFs nuevos.
+# POR QUE NO SE DILATO MAS
+# El coste esta casi todo en Storage, no en la base: la base son 3,4 MB por
+# pasada. Pasar Storage de semanal a mensual es lo que baja el consumo de
+# 0,93 GB a 0,21 GB. Dilatar ademas la base ahorraria 12 MB al mes (el 0,2%
+# de la cuota) a cambio de perder hasta un mes de leads, cotizaciones y
+# correos en lugar de una semana. No merece la pena.
+#
+# CONTRAPARTIDA QUE HAY QUE TENER PRESENTE
+# Con cadencia semanal se pueden perder hasta 7 dias de datos. Si eso llega a
+# ser inaceptable, la linea a cambiar es el cron: '37 5 * * *' lo devuelve a
+# diario y cuesta 87 MB/mes mas (del 3,8% al 5,5% de la cuota).
+#
+# Disparadores: cron semanal, boton manual (Actions) y repository_dispatch
+# para un sistema externo como cron-job.org.
+#
+# Retencion: ver .github/scripts/rotar-backups.py (con autoprueba incluida).
+
 on:
   schedule:
-    - cron: '37 5 * * *'
-    - cron: '37 6 * * 0'
+    - cron: '37 5 * * 0'
   workflow_dispatch:
     inputs:
       incluir_storage:
@@ -43,16 +45,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write   # required for the keep-alive heartbeat commit
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Install Postgres-17 client + rclone + age + gh
+      - name: Instalar cliente de Postgres 17, rclone, age y Vercel CLI
         run: |
           set -euo pipefail
-          # Postgres 17 client (Supabase is on PG 17 in 2026)
           sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
             > /etc/apt/sources.list.d/pgdg.list'
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | \
@@ -61,74 +62,201 @@ jobs:
           sudo apt-get install -y -qq postgresql-client-17 || \
             sudo apt-get install -y -qq postgresql-client-16 || \
             sudo apt-get install -y -qq postgresql-client-15
-          # rclone — pinned to ≤1.67 because newer versions break Supabase S3 signing
+          # rclone fijado a 1.67: las versiones nuevas rompen la firma S3 de Supabase.
           curl -fsSL https://downloads.rclone.org/v1.67.0/rclone-v1.67.0-linux-amd64.zip -o /tmp/rclone.zip
           sudo unzip -qq -o /tmp/rclone.zip -d /tmp/rclone
           sudo install /tmp/rclone/rclone-*/rclone /usr/local/bin/rclone
-          # age (encryption)
           curl -fsSL https://github.com/FiloSottile/age/releases/download/v1.2.0/age-v1.2.0-linux-amd64.tar.gz | \
             sudo tar -xz -C /usr/local/bin --strip-components=1 age/age age/age-keygen
-          # Vercel CLI
           npm i -g vercel@latest --silent
-          echo "Tool versions:"
+          echo "Versiones:"
           pg_dump --version | head -1
           rclone version | head -1
           age --version
-          vercel --version
+          jq --version
 
-      - name: Stamp + workspace
+      - name: Marca de tiempo y carpetas
         run: |
+          set -euo pipefail
           STAMP=$(date -u +%Y%m%d-%H%M)
           echo "STAMP=$STAMP" >> "$GITHUB_ENV"
           mkdir -p out/db out/storage out/vercel
-          echo "Backup stamp: $STAMP"
+          echo "Marca de esta copia: $STAMP"
 
-      # Storage son 198 MB de egress por pasada. Solo se sincroniza en la
-      # ejecucion de los domingos, cuando se pide a mano, o cuando lo dispara
-      # un sistema externo (que se asume deliberado).
+      # ------------------------------------------------------------------
+      # El workflow fallo 13 veces seguidas entre el 2026-11-28 y el
+      # 2026-12-10, siempre en el volcado, porque fijaba a ciegas
+      # `PGPORT: 5432` y confiaba en el secreto SUPABASE_DB_HOST. Supabase
+      # habia movido el pooler del proyecto de aws-0 a aws-1 el 2026-11-27 y
+      # el secreto quedo apuntando al host viejo, que responde
+      # "Tenant or user not found".
+      #
+      # En vez de volver a fijar valores a ciegas, ahora se descubre la
+      # conexion en tiempo de ejecucion: se prueban las combinaciones
+      # conocidas y se usa la primera que conteste. Asi un futuro cambio de
+      # host no vuelve a romper la copia en silencio.
+      #
+      # El 5432 (pooler en modo sesion) se prueba primero a proposito:
+      # pg_dump necesita una sesion estable y no es fiable sobre un pooler
+      # en modo transaccion.
+      # ------------------------------------------------------------------
+      - name: Resolver la conexion a Postgres
+        env:
+          HOST_SECRETO: ${{ secrets.SUPABASE_DB_HOST }}
+          USER_SECRETO: ${{ secrets.SUPABASE_DB_USER }}
+          PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+          SRK: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          set -uo pipefail
+
+          if [ -z "${PGPASSWORD:-}" ]; then
+            echo "El secreto SUPABASE_DB_PASSWORD esta vacio. Sin el no hay nada que hacer."
+            exit 1
+          fi
+
+          # Referencia del proyecto, sacada del payload del JWT de service_role.
+          # A proposito SIN jq: de esta referencia sale el usuario
+          # `postgres.<ref>`, que es el candidato que mas probabilidades tiene
+          # de funcionar. Si dependiera de una herramienta externa y esa
+          # herramienta no estuviera, se perderia el mejor candidato y la
+          # copia fallaria por un motivo que no tiene nada que ver.
+          REF=""
+          if [ -n "${SRK:-}" ]; then
+            P=$(printf '%s' "$SRK" | cut -d. -f2 | tr '_-' '/+')
+            case $(( ${#P} % 4 )) in
+              2) P="$P==" ;;
+              3) P="$P=" ;;
+            esac
+            REF=$(printf '%s' "$P" | base64 -d 2>/dev/null \
+                  | sed -n 's/.*"ref"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+          fi
+          echo "Referencia del proyecto: ${REF:-(no se pudo derivar del JWT)}"
+
+          # Candidatos. El valor del secreto va primero: si es correcto, gana.
+          HOSTS="${HOST_SECRETO:-}"
+          for h in aws-1-us-east-1.pooler.supabase.com aws-0-us-east-1.pooler.supabase.com; do
+            case " $HOSTS " in *" $h "*) ;; *) HOSTS="$HOSTS $h" ;; esac
+          done
+          USERS="${USER_SECRETO:-}"
+          for u in "postgres.$REF" postgres; do
+            [ "$u" = "postgres." ] && continue
+            case " $USERS " in *" $u "*) ;; *) USERS="$USERS $u" ;; esac
+          done
+
+          export PGDATABASE=postgres PGSSLMODE=require PGCONNECT_TIMEOUT=10
+          GANADOR=""
+          CLAVE_MAL=0
+          echo
+          echo "Probando combinaciones (5432 = modo sesion, el que necesita pg_dump):"
+          for port in 5432 6543; do
+            for host in $HOSTS; do
+              [ -z "$host" ] && continue
+              for user in $USERS; do
+                [ -z "$user" ] && continue
+                if PGHOST="$host" PGPORT="$port" PGUSER="$user" \
+                     psql -At -c 'select 1' >/dev/null 2>/tmp/psql.err; then
+                  echo "  OK      $host:$port  usuario=$user"
+                  GANADOR="$host|$port|$user"
+                  break 3
+                fi
+                MOTIVO="motivo no reconocido"
+                if   grep -qi 'tenant or user not found' /tmp/psql.err; then MOTIVO="host o usuario incorrectos"
+                elif grep -qi 'password authentication failed' /tmp/psql.err; then MOTIVO="CONTRASENA INCORRECTA"; CLAVE_MAL=1
+                elif grep -qi 'timeout expired\|could not connect\|could not translate' /tmp/psql.err; then MOTIVO="sin ruta de red"
+                fi
+                echo "  fallo   $host:$port  usuario=$user  -> $MOTIVO"
+              done
+            done
+          done
+
+          if [ -z "$GANADOR" ]; then
+            echo
+            echo "Ninguna combinacion de host, puerto y usuario conecta."
+            if [ "$CLAVE_MAL" = "1" ]; then
+              echo "Al menos una respondio 'password authentication failed':"
+              echo "el secreto SUPABASE_DB_PASSWORD esta desfasado. Rotalo en"
+              echo "Supabase > Project Settings > Database y actualizalo en los"
+              echo "secretos del repositorio."
+            else
+              echo "Revisa los secretos SUPABASE_DB_HOST y SUPABASE_DB_USER."
+              echo "Valor correcto segun la API de gestion de Supabase:"
+              echo "  host    aws-1-us-east-1.pooler.supabase.com"
+              echo "  usuario postgres.<referencia-del-proyecto>"
+            fi
+            exit 1
+          fi
+
+          HOST_OK="${GANADOR%%|*}"
+          RESTO="${GANADOR#*|}"
+          PORT_OK="${RESTO%%|*}"
+          USER_OK="${RESTO##*|}"
+          {
+            echo "PGHOST=$HOST_OK"
+            echo "PGPORT=$PORT_OK"
+            echo "PGUSER=$USER_OK"
+          } >> "$GITHUB_ENV"
+
+          echo
+          if [ "$PORT_OK" = "5432" ]; then
+            echo "Pooler en modo sesion. pg_dump puede trabajar con garantias."
+          else
+            echo "AVISO: solo contesta el $PORT_OK (modo transaccion)."
+            echo "pg_dump sobre un pooler transaccional no es fiable; si el"
+            echo "volcado sale mal, la comprobacion de integridad lo detendra"
+            echo "antes de subir nada."
+          fi
+          if [ "$HOST_OK" != "${HOST_SECRETO:-}" ]; then
+            echo
+            echo "OJO: el secreto SUPABASE_DB_HOST no es el host que funciona."
+            echo "La copia se ha salvado por el descubrimiento automatico, pero"
+            echo "conviene corregir el secreto a: $HOST_OK"
+          fi
+
+      # Storage son 198 MB de egress por pasada: solo el primer domingo de
+      # cada mes, a mano, o por disparo externo (que se asume deliberado).
       - name: Decidir si esta pasada incluye Storage
         run: |
           set -euo pipefail
-          SCHED='${{ github.event.schedule }}'
+          DIA=$(date -u +%-d)
           MANUAL='${{ github.event.inputs.incluir_storage }}'
-          if [ "$SCHED" = "37 6 * * 0" ] || [ "$MANUAL" = "true" ] \
-             || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+          if [ "$MANUAL" = "true" ] \
+             || [ "${{ github.event_name }}" = "repository_dispatch" ] \
+             || [ "$DIA" -le 7 ]; then
             echo "STORAGE=yes" >> "$GITHUB_ENV"
             echo "Esta pasada SI sincroniza Storage (~198 MB de egress)."
           else
             echo "STORAGE=no" >> "$GITHUB_ENV"
-            echo "Esta pasada NO sincroniza Storage. Solo base + usuarios + Vercel."
+            echo "Esta pasada NO sincroniza Storage. Solo base, usuarios y Vercel."
+            echo "Dia del mes: $DIA (Storage va el primer domingo, dia <= 7)."
           fi
 
-      - name: Dump Postgres (schema + data via Session Pooler)
+      - name: Volcar Postgres (esquema y datos)
         env:
-          PGHOST: ${{ secrets.SUPABASE_DB_HOST }}
-          PGPORT: '5432'
-          PGUSER: ${{ secrets.SUPABASE_DB_USER }}
-          PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
           PGDATABASE: postgres
           PGSSLMODE: require
+          PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
         run: |
           set -euo pipefail
-          # Pass 1 — role names (informational; restore uses platform-managed roles).
+          echo "Conectando a $PGHOST:$PGPORT como $PGUSER"
+
+          # Pasada 1 — nombres de roles (informativo; al restaurar se usan
+          # los roles que gestiona la plataforma).
           psql -At -c "SELECT rolname FROM pg_roles WHERE rolname NOT LIKE 'pg_%' ORDER BY 1" \
             > out/db/roles-$STAMP.txt
 
-          # Pass 2 — schema DDL for public + storage (tables, RLS, funcs, triggers).
+          # Pasada 2 — DDL de public y storage: tablas, RLS, funciones, triggers.
           pg_dump \
             --schema=public \
             --schema=storage \
             -s --no-owner --no-privileges \
             -f out/db/schema-$STAMP.sql
 
-          # Pass 3 — data for public + storage (custom format).
-          # Las tablas obs_* son telemetria del propio monitor: 31,6 MB de los
-          # 35,0 MB que viajaban por el cable, el 90% del volcado, y crecen
-          # 5.664 filas al dia por un pg_cron cada 30 minutos. Es dato derivado
-          # que se regenera solo, asi que se excluyen SUS FILAS pero no su
-          # definicion: con --exclude-table-data un restore recrea las tablas
-          # vacias y el monitor vuelve a llenarlas. Sin ellas el volcado baja a
-          # 3,4 MB, que es lo que ocupan leads, cotizaciones, correos y CMS.
+          # Pasada 3 — datos de public y storage, formato propio de pg_dump.
+          # Las tablas obs_* son telemetria del monitor: 31,6 MB de los 35,0 MB
+          # que viajaban por el cable, y se regeneran solas (pg_cron cada 30
+          # minutos). Se excluyen SUS FILAS, no su definicion: al restaurar se
+          # recrean vacias y el monitor las vuelve a llenar. Sin ellas el
+          # volcado baja a 3,4 MB.
           pg_dump \
             --schema=public \
             --schema=storage \
@@ -138,66 +266,116 @@ jobs:
 
           ls -lh out/db/
 
-      - name: Export auth.users via Supabase Admin API
+      - name: Exportar auth.users por la API de administracion
         env:
           SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           SRK: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
           set -euo pipefail
-          # The pg_dump role on Supabase Free cannot read `auth.*` directly.
-          # The Auth Admin API (service_role JWT) returns user rows as JSON.
-          # We page through until empty. NOTE: password hashes are NOT returned
-          # by this endpoint by design — see RESTORE_RUNBOOK §3.4.
-
-          # Derive SUPABASE_URL from the project ref if env var was not set.
+          # El rol de pg_dump en el plan Free no puede leer `auth.*`. La API de
+          # administracion (JWT de service_role) devuelve los usuarios en JSON.
+          # OJO: los hashes de contrasena NO los devuelve, por diseño.
+          # Ver RESTORE_RUNBOOK §3.4.
           if [ -z "${SUPABASE_URL:-}" ]; then
-            REF=$(python -c "
-          import base64,json
-          jwt=\"$SRK\"
-          payload = jwt.split('.')[1]
-          payload += '=' * (-len(payload) % 4)
-          print(json.loads(base64.urlsafe_b64decode(payload))['ref'])
-          ")
+            P=$(printf '%s' "$SRK" | cut -d. -f2 | tr '_-' '/+')
+            case $(( ${#P} % 4 )) in
+              2) P="$P==" ;;
+              3) P="$P=" ;;
+            esac
+            REF=$(printf '%s' "$P" | base64 -d \
+                  | sed -n 's/.*"ref"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
             SUPABASE_URL="https://$REF.supabase.co"
           fi
-          echo "Using $SUPABASE_URL/auth/v1/admin/users"
+          echo "Usando $SUPABASE_URL/auth/v1/admin/users"
 
-          PAGE=1
-          PER_PAGE=1000
           OUT="out/db/auth-users-$STAMP.json"
-          echo '{"users":[]}' > "$OUT"
-
+          PER_PAGE=1000
+          PAGE=1
+          rm -f /tmp/pagina-*.json
           while :; do
             RESP=$(curl -sfSL \
               -H "apikey: $SRK" \
               -H "Authorization: Bearer $SRK" \
               "$SUPABASE_URL/auth/v1/admin/users?page=$PAGE&per_page=$PER_PAGE")
-            COUNT=$(echo "$RESP" | python -c "import json,sys; print(len(json.load(sys.stdin).get('users',[])))")
-            echo "  page=$PAGE count=$COUNT"
-            if [ "$COUNT" = "0" ]; then break; fi
-            # Merge users into the accumulator.
-            python - <<PYEOF
-          import json
-          acc = json.load(open("$OUT"))
-          new = json.loads("""$RESP""").get("users", [])
-          acc["users"].extend(new)
-          json.dump(acc, open("$OUT","w"), indent=2)
-          PYEOF
-            if [ "$COUNT" -lt "$PER_PAGE" ]; then break; fi
+            printf '%s' "$RESP" | jq '.users' > "/tmp/pagina-$PAGE.json"
+            COUNT=$(jq 'length' "/tmp/pagina-$PAGE.json")
+            echo "  pagina=$PAGE usuarios=$COUNT"
+            [ "$COUNT" = "0" ] && rm -f "/tmp/pagina-$PAGE.json" && break
+            [ "$COUNT" -lt "$PER_PAGE" ] && break
             PAGE=$((PAGE+1))
-            # Safety stop in case of an API loop.
             if [ "$PAGE" -gt 50 ]; then
-              echo "WARNING: stopped after 50 pages (~50k users). Bump if you legitimately have more."
+              echo "AVISO: cortado tras 50 paginas (~50k usuarios). Subir el limite si de verdad hay mas."
               break
             fi
           done
-
-          # Summary
-          TOTAL=$(python -c "import json; print(len(json.load(open('$OUT'))['users']))")
-          echo "Auth users backed up: $TOTAL"
+          jq -s 'add // [] | {users: .}' /tmp/pagina-*.json > "$OUT"
+          echo "Usuarios copiados: $(jq '.users | length' "$OUT")"
           du -h "$OUT"
 
-      - name: Configure rclone for Supabase S3
+      # ------------------------------------------------------------------
+      # Hasta ahora el workflow subia lo que hubiera salido del volcado sin
+      # mirarlo. Un volcado truncado o vacio se habria guardado como copia
+      # buena y nadie se habria enterado hasta el dia de restaurar. Estas
+      # comprobaciones paran la ejecucion antes de subir nada.
+      # ------------------------------------------------------------------
+      - name: Comprobar que la copia sirve para restaurar
+        run: |
+          set -euo pipefail
+          FALLOS=0
+          aviso() { echo "  FALLA  $1"; FALLOS=$((FALLOS+1)); }
+          bien()  { echo "  ok     $1"; }
+
+          # 1. El esquema tiene estructura de verdad.
+          TABLAS=$(grep -c '^CREATE TABLE' "out/db/schema-$STAMP.sql" || true)
+          if [ "$TABLAS" -ge 40 ]; then bien "esquema con $TABLAS CREATE TABLE"
+          else aviso "el esquema solo tiene $TABLAS CREATE TABLE (se esperaban 40 o mas)"; fi
+
+          # 2. El archivo de datos es un volcado valido y legible.
+          if pg_restore --list "out/db/data-$STAMP.dump" > /tmp/toc.txt 2>/tmp/toc.err; then
+            bien "pg_restore --list abre el volcado sin errores"
+          else
+            aviso "pg_restore no puede leer el volcado: $(head -2 /tmp/toc.err | tr '\n' ' ')"
+          fi
+
+          # 3. Las tablas que de verdad duelen llevan datos dentro.
+          CRITICAS="leads quotations vouchers emails profiles tourism_providers destinations blog_posts mailboxes service_inventory"
+          for t in $CRITICAS; do
+            if grep -qE "TABLE DATA public $t( |$)" /tmp/toc.txt; then bien "datos de $t presentes"
+            else aviso "FALTAN los datos de la tabla $t"; fi
+          done
+
+          # 4. Los usuarios estan y el JSON es valido.
+          # Con python3, no con jq, para poder distinguir "cero usuarios" de
+          # "el archivo no se puede leer": son averias distintas y la segunda
+          # no debe disfrazarse de la primera.
+          USUARIOS=$(python3 -c \
+            "import json,sys; print(len(json.load(open(sys.argv[1],encoding='utf-8'))['users']))" \
+            "out/db/auth-users-$STAMP.json" 2>/dev/null || echo ilegible)
+          if [ "$USUARIOS" = "ilegible" ]; then
+            aviso "el JSON de usuarios de auth no se puede leer o no tiene la clave 'users'"
+          elif [ "$USUARIOS" -ge 1 ]; then
+            bien "$USUARIOS usuarios de auth copiados"
+          else
+            aviso "el JSON de usuarios es valido pero esta vacio"
+          fi
+
+          # 5. Si tocaba Storage, tiene que haber bajado algo.
+          if [ "$STORAGE" = "yes" ]; then
+            BYTES=$(du -sb out/storage/ | cut -f1)
+            if [ "$BYTES" -ge 1000000 ]; then bien "Storage: $(du -sh out/storage/ | cut -f1)"
+            else aviso "Storage solo trajo $BYTES bytes; se esperaban del orden de 198 MB"; fi
+          else
+            bien "Storage no tocaba en esta pasada"
+          fi
+
+          echo
+          if [ "$FALLOS" -gt 0 ]; then
+            echo "$FALLOS comprobacion(es) fallidas: NO se sube una copia que no sirve."
+            exit 1
+          fi
+          echo "La copia esta completa y es restaurable."
+
+      - name: Configurar rclone para el S3 de Supabase
         if: env.STORAGE == 'yes'
         run: |
           mkdir -p ~/.config/rclone
@@ -212,38 +390,38 @@ jobs:
           force_path_style = true
           EOF
 
-      - name: Sync ALL Storage buckets (auto-discover)
+      - name: Sincronizar todos los buckets de Storage
         if: env.STORAGE == 'yes'
         run: |
           set -euo pipefail
           mkdir -p out/storage
-          # Discover every bucket the S3 creds can see, then sync each.
-          # This auto-covers buckets created in the future (no workflow edit needed).
+          # Se descubren todos los buckets que vean las credenciales S3, asi
+          # los buckets futuros entran solos sin tocar el workflow.
           BUCKETS=$(rclone lsd supa: --s3-list-version 2 | awk '{print $NF}' | grep -v '^$')
           if [ -z "$BUCKETS" ]; then
-            echo "WARNING: no buckets discovered. S3 creds may be wrong or all buckets empty."
+            echo "AVISO: no se descubrio ningun bucket. Credenciales S3 mal o todo vacio."
             exit 1
           fi
-          echo "Buckets to back up:"
+          echo "Buckets a copiar:"
           echo "$BUCKETS" | sed 's/^/  - /'
           for B in $BUCKETS; do
             echo
-            echo "=== Syncing bucket: $B ==="
+            echo "=== Sincronizando bucket: $B ==="
             mkdir -p "out/storage/$B"
             rclone sync "supa:$B" "out/storage/$B" \
               --transfers 4 --checkers 8 \
               --s3-list-version 2 \
               --stats=10s --stats-one-line || {
-                echo "WARNING: sync of bucket '$B' failed; continuing with the rest."
+                echo "AVISO: fallo la sincronizacion del bucket '$B'; se sigue con el resto."
               }
           done
           echo
-          echo "=== Per-bucket size ==="
+          echo "=== Tamaño por bucket ==="
           du -sh out/storage/*/ 2>/dev/null
-          echo "=== Total storage backed up ==="
+          echo "=== Total de Storage copiado ==="
           du -sh out/storage/
 
-      - name: Pull Vercel env + project metadata
+      - name: Traer variables y metadatos de Vercel
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_PROJECT: ${{ secrets.VERCEL_PROJECT }}
@@ -253,164 +431,133 @@ jobs:
           mkdir -p .vercel && echo "{}" > .vercel/project.json
           vercel link --yes --project="$VERCEL_PROJECT" --token="$VERCEL_TOKEN" || true
 
-          # Env vars per environment.
           for envname in production preview development; do
             vercel env pull "$GITHUB_WORKSPACE/out/vercel/.env.$envname" \
               --environment=$envname --yes --token="$VERCEL_TOKEN" || \
-              echo "  (no $envname env vars to pull, continuing)"
+              echo "  (sin variables en $envname, se sigue)"
           done
           cp -r .vercel "$GITHUB_WORKSPACE/out/vercel/.vercel" || true
 
-          # Resolve projectId from the link the CLI just created.
-          PID=$(python -c "import json; print(json.load(open('.vercel/project.json'))['projectId'])" 2>/dev/null || true)
-          ORG=$(python -c "import json; print(json.load(open('.vercel/project.json'))['orgId'])" 2>/dev/null || true)
-          echo "Resolved projectId=$PID  orgId=$ORG"
+          PID=$(jq -r '.projectId // empty' .vercel/project.json 2>/dev/null || true)
+          ORG=$(jq -r '.orgId // empty' .vercel/project.json 2>/dev/null || true)
+          echo "projectId=$PID  orgId=$ORG"
 
-          # Project metadata (framework, build cmd, regions, root dir, etc.)
           if [ -n "$PID" ]; then
             curl -fsSL -H "Authorization: Bearer $VERCEL_TOKEN" \
               "https://api.vercel.com/v9/projects/$PID" \
               > "$GITHUB_WORKSPACE/out/vercel/project.json" || \
-              echo "WARNING: could not pull project metadata"
-
-            # Custom domains attached to this project.
+              echo "AVISO: no se pudieron traer los metadatos del proyecto"
             curl -fsSL -H "Authorization: Bearer $VERCEL_TOKEN" \
               "https://api.vercel.com/v9/projects/$PID/domains" \
               > "$GITHUB_WORKSPACE/out/vercel/domains.json" || \
-              echo "WARNING: could not pull domains"
-
-            # Deployment hooks (URLs that external schedulers may call).
+              echo "AVISO: no se pudieron traer los dominios"
             curl -fsSL -H "Authorization: Bearer $VERCEL_TOKEN" \
               "https://api.vercel.com/v1/projects/$PID/deploy-hooks" \
               > "$GITHUB_WORKSPACE/out/vercel/deploy-hooks.json" 2>/dev/null || \
-              echo "(no deploy hooks endpoint or none configured)"
+              echo "  (sin deploy hooks)"
           fi
 
-          # Account-level domains (some may not be attached to a project yet).
           curl -fsSL -H "Authorization: Bearer $VERCEL_TOKEN" \
             "https://api.vercel.com/v5/domains" \
             > "$GITHUB_WORKSPACE/out/vercel/account-domains.json" || \
-            echo "WARNING: could not pull account domains"
+            echo "AVISO: no se pudieron traer los dominios de la cuenta"
 
           ls -la "$GITHUB_WORKSPACE/out/vercel/" || true
 
-      - name: Tar + encrypt with age
+      - name: Empaquetar y cifrar con age
         env:
           AGE_PUB: ${{ secrets.AGE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           tar -cf - out/ | gzip -9 | age -r "$AGE_PUB" > backup-$STAMP.tgz.age
           ls -lh backup-$STAMP.tgz.age
-          echo "Encrypted backup size: $(du -h backup-$STAMP.tgz.age | cut -f1)"
+          echo "Copia cifrada: $(du -h backup-$STAMP.tgz.age | cut -f1)"
 
-      - name: Upload to private backups repo (GitHub Release)
+      - name: Subir al repositorio privado de copias
         env:
           GH_TOKEN: ${{ secrets.BACKUP_REPO_PAT }}
         run: |
           set -euo pipefail
-          # Install gh CLI (always-current)
-          type -p gh >/dev/null || (sudo apt-get install -y -qq gh)
-          # El titulo dice si la copia trae Storage. El nombre del TAG no cambia:
-          # la rotacion lo parsea con una expresion regular estricta
-          # (`backup-YYYYMMDD-HHMM`) y cualquier sufijo la romperia.
+          type -p gh >/dev/null || sudo apt-get install -y -qq gh
+          # El titulo dice si la copia trae Storage, y la rotacion lo lee para
+          # no borrar nunca la ultima copia completa. El TAG no cambia de
+          # formato: `rotar-backups.py` lo parsea con una expresion estricta.
           if [ "$STORAGE" = "yes" ]; then
             TITULO="Backup $STAMP (completo: base + Storage)"
             ALCANCE="INCLUYE todos los buckets de Storage."
           else
             TITULO="Backup $STAMP (solo base, sin Storage)"
-            ALCANCE="NO incluye Storage: para imagenes, PDFs y adjuntos hay que ir a la copia completa del domingo mas cercano."
+            ALCANCE="NO incluye Storage: para imagenes, PDFs y adjuntos hay que ir a la copia completa del primer domingo del mes."
           fi
           gh release create "backup-$STAMP" backup-$STAMP.tgz.age \
             --repo frincones/backups-checkingvenezuela \
             --title "$TITULO" \
-            --notes "Encrypted with age. $ALCANCE Components: pg_dump (public+storage schema; data sin las tablas obs_* de telemetria) + auth.users JSON via Admin API + Vercel env vars + Vercel project/domains metadata. Retention: last 7 days + 1 per month (cap 1 year)."
+            --notes "Cifrada con age. $ALCANCE Contenido: pg_dump (esquema public+storage; datos sin las filas de las tablas obs_* de telemetria) + auth.users en JSON por la API de administracion + variables de Vercel + metadatos de proyecto y dominios. Comprobada: pg_restore --list la abre y las 10 tablas criticas llevan datos. Retencion: 8 copias recientes + 1 por mes (tope 1 año), conservando siempre la ultima completa."
 
-      - name: Rotate — tiered retention (7 days daily + monthly, cap 1 year)
+      - name: Rotar las copias antiguas
         env:
           GH_TOKEN: ${{ secrets.BACKUP_REPO_PAT }}
         run: |
           set -euo pipefail
-          # Rotation rules (applied per release, newest first):
-          #   age > 365 days                  → delete
-          #   age <= 7 days                   → keep (daily granularity)
-          #   first release of its month      → keep (monthly granularity)
-          #   anything else                   → delete
-          # Result: ~7 daily + ~11 monthly = ~18 releases stored long-term.
-          #
-          # Age is derived from the TAG NAME (`backup-YYYYMMDD-HHMM`) rather
-          # than from `gh release list`'s createdAt field. Reason: this repo
-          # only receives `gh release create` calls and never new commits,
-          # so every git tag points at the same HEAD commit and GitHub
-          # reports the same createdAt (the commit date) for every tag.
-          # That broke rotation from 2026-06-30 to 2026-07-14: every day
-          # all rows tied on age → only the "first of month" survived, so
-          # the daily backup from the previous day was deleted.
+          # La politica y sus pruebas viven en el script, no aqui dentro:
+          #   python3 .github/scripts/rotar-backups.py --probar
           gh release list --repo frincones/backups-checkingvenezuela \
-            --limit 200 --json tagName > /tmp/releases.json
+            --limit 200 --json tagName,name > /tmp/releases.json
 
-          python <<'PYEOF'
-          import json
-          import re
-          from datetime import datetime, timezone
-
-          rels = json.load(open('/tmp/releases.json'))
-          # Only the workflow's own releases are candidates for rotation.
-          # Anything renamed off the `backup-` prefix is preserved forever
-          # (intentional opt-out, e.g. for audits or compliance snapshots).
-          rels = [r for r in rels if r['tagName'].startswith('backup-')]
-
-          def parse_tag_date(tag):
-              # Format: backup-YYYYMMDD-HHMM  → aware UTC datetime.
-              m = re.match(r'^backup-(\d{8})-(\d{4})$', tag)
-              if not m:
-                  return None
-              return datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M').replace(tzinfo=timezone.utc)
-
-          # Sort newest first BY REAL DATE derived from the tag name.
-          rels = [r for r in rels if parse_tag_date(r['tagName']) is not None]
-          rels.sort(key=lambda r: parse_tag_date(r['tagName']), reverse=True)
-
-          now = datetime.now(timezone.utc)
-          seen_months = set()
-          to_delete = []
-          for r in rels:
-              created = parse_tag_date(r['tagName'])
-              age_days = (now - created).days
-              month_key = created.strftime('%Y-%m')
-              if age_days > 365:
-                  to_delete.append(r['tagName'])
-              elif age_days <= 7:
-                  pass  # keep: daily window
-              elif month_key not in seen_months:
-                  seen_months.add(month_key)  # keep: first of its month
-              else:
-                  to_delete.append(r['tagName'])
-
-          # Trailing newline so `while read` reads the last line reliably.
-          with open('/tmp/to_delete.txt', 'w') as f:
-              for tag in to_delete:
-                  f.write(tag + '\n')
-          print(f'Tagged backup-* releases evaluated: {len(rels)}')
-          print(f'Will delete: {len(to_delete)}')
-          print(f'Will keep:   {len(rels) - len(to_delete)}')
-          for tag in to_delete:
-              print(f'  → will delete: {tag}')
-          PYEOF
+          python3 .github/scripts/rotar-backups.py /tmp/releases.json --salida /tmp/to_delete.txt
 
           while IFS= read -r tag; do
             [ -z "$tag" ] && continue
-            echo "  Deleting old release: $tag"
+            echo "  Borrando copia antigua: $tag"
             gh release delete "$tag" --yes --cleanup-tag \
               --repo frincones/backups-checkingvenezuela || true
           done < /tmp/to_delete.txt
 
-      - name: Final summary
+      - name: Resumen
         run: |
           echo "=========================================="
-          echo "Backup complete: backup-$STAMP"
-          echo "  - DB schema:  $(du -h out/db/schema-$STAMP.sql | cut -f1)"
-          echo "  - DB data:    $(du -h out/db/data-$STAMP.dump | cut -f1)"
-          echo "  - Storage:    $(du -sh out/storage/ | cut -f1)"
-          echo "  - Encrypted:  $(du -h backup-$STAMP.tgz.age | cut -f1)"
-          echo "Release URL: https://github.com/frincones/backups-checkingvenezuela/releases/tag/backup-$STAMP"
+          echo "Copia terminada: backup-$STAMP"
+          echo "  - Esquema:   $(du -h out/db/schema-$STAMP.sql | cut -f1)"
+          echo "  - Datos:     $(du -h out/db/data-$STAMP.dump | cut -f1)"
+          echo "  - Storage:   $(du -sh out/storage/ | cut -f1)  (incluido: $STORAGE)"
+          echo "  - Cifrada:   $(du -h backup-$STAMP.tgz.age | cut -f1)"
+          echo "  - Conexion:  $PGHOST:$PGPORT"
+          echo "Release: https://github.com/frincones/backups-checkingvenezuela/releases/tag/backup-$STAMP"
           echo "=========================================="
+
+      # ------------------------------------------------------------------
+      # La averia de verdad no fue que el backup fallara, sino que fallara
+      # 13 veces sin que nadie se enterara. Este aviso va al repositorio
+      # PRIVADO de copias (el principal es publico), y GitHub manda correo
+      # al abrirse la incidencia.
+      # ------------------------------------------------------------------
+      - name: Avisar si la copia ha fallado
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_REPO_PAT }}
+        run: |
+          set +e
+          type -p gh >/dev/null || sudo apt-get install -y -qq gh
+          REPO=frincones/backups-checkingvenezuela
+          URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          CUERPO="La copia de seguridad ha fallado el $(date -u +'%Y-%m-%d %H:%M UTC').
+
+          Registro: $URL
+
+          Mientras esto siga fallando NO se esta generando ninguna copia, y el
+          plan Free de Supabase no guarda copias propias: no hay red de seguridad.
+
+          Primero mirar el paso 'Resolver la conexion a Postgres' del registro:
+          dice que combinacion de host, puerto y usuario se probo y por que
+          fallo cada una."
+          ABIERTA=$(gh issue list --repo "$REPO" --state open \
+            --search "Copia de seguridad fallida in:title" --json number --jq '.[0].number')
+          if [ -n "$ABIERTA" ]; then
+            gh issue comment "$ABIERTA" --repo "$REPO" --body "$CUERPO" \
+              && echo "Comentado en la incidencia #$ABIERTA"
+          else
+            gh issue create --repo "$REPO" \
+              --title "Copia de seguridad fallida" \
+              --body "$CUERPO" && echo "Incidencia abierta"
+          fi
+          exit 0
