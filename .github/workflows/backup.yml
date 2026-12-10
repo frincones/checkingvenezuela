@@ -2,26 +2,35 @@ name: Backup
 
 # CADENCIA (revisada el 2026-12-10)
 # ---------------------------------
-# Antes: base todos los dias + Storage los domingos. 0,93 GB/mes de egress.
+# Antes: base todos los dias + Storage los domingos.
 # Ahora: todo los DOMINGOS, y Storage solo el primer domingo de cada mes.
 #
-#   semanal  (domingos)            base + usuarios + Vercel   ~3,4 MB
-#   mensual  (1er domingo del mes) lo anterior MAS Storage     ~198 MB
+#   semanal  (domingos)            base + usuarios + Vercel   ~11 MB
+#   mensual  (1er domingo del mes) lo anterior MAS Storage     +201 MB
 #
-# Cuenta: 4,3 x 3,4 MB + 1 x 198,3 MB = ~213 MB/mes, el 3,8% de la cuota de
+# Cifras MEDIDAS en el run #190 del 2026-12-10, no estimadas:
+#   esquema 288 KB | datos 11 MB | Storage 201 MB | cifrada 201 MB
+#   Storage por bucket: cms-images 103 MB, email-attachments 58 MB,
+#   documents 42 MB, chatbot-kb 4 KB.
+#
+# Cuenta: 4,3 x 11 MB + 1 x 201 MB = ~248 MB/mes, el 4,5% de la cuota de
 # 5,5 GB del plan Free. Antes era el 17%.
 #
+# OJO: REVERTIR.md daba 3,4 MB para el volcado, medido el 2026-12-08. El
+# valor real es 11 MB. La diferencia no cambia la decision (sigue siendo
+# calderilla al lado de Storage) pero conviene no arrastrar el numero viejo.
+#
 # POR QUE NO SE DILATO MAS
-# El coste esta casi todo en Storage, no en la base: la base son 3,4 MB por
-# pasada. Pasar Storage de semanal a mensual es lo que baja el consumo de
-# 0,93 GB a 0,21 GB. Dilatar ademas la base ahorraria 12 MB al mes (el 0,2%
-# de la cuota) a cambio de perder hasta un mes de leads, cotizaciones y
-# correos en lugar de una semana. No merece la pena.
+# El coste esta casi todo en Storage, no en la base. Pasar Storage de semanal
+# a mensual es lo que baja el consumo del 17% al 4,5%. Dilatar ademas la base
+# a mensual ahorraria 38 MB al mes (el 0,7% de la cuota) a cambio de perder
+# hasta un mes de leads, cotizaciones y correos en lugar de una semana.
+# No merece la pena.
 #
 # CONTRAPARTIDA QUE HAY QUE TENER PRESENTE
 # Con cadencia semanal se pueden perder hasta 7 dias de datos. Si eso llega a
 # ser inaceptable, la linea a cambiar es el cron: '37 5 * * *' lo devuelve a
-# diario y cuesta 87 MB/mes mas (del 3,8% al 5,5% de la cuota).
+# diario y cuesta 283 MB/mes mas (del 4,5% al 9,7% de la cuota).
 #
 # Disparadores: cron semanal, boton manual (Actions) y repository_dispatch
 # para un sistema externo como cron-job.org.
