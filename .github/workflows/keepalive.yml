@@ -1,10 +1,21 @@
 name: Keepalive Supabase
 
-# Supabase Free pauses projects after 7 days of inactivity. This workflow
-# runs every 4 days, hits the database with a trivial query and the
-# storage bucket with a HEAD, so neither piece is considered idle.
-# Also prevents GitHub from auto-disabling this scheduled workflow at the
-# 60-day-no-activity mark.
+# El plan Free de Supabase pausa los proyectos tras 7 dias de inactividad.
+# Este workflow corre cada 4 dias y hace una consulta trivial, asi que la
+# base nunca se considera inactiva. Tambien evita que GitHub deshabilite
+# solo el cron a los 60 dias sin actividad en el repositorio.
+#
+# El egress es despreciable: una fila de una consulta.
+#
+# AVERIA CORREGIDA EL 2026-12-10
+# Fallaba desde el 2026-11-29 en el paso 'Ping the database'. Misma causa
+# que backup.yml: fijaba `PGPORT: 5432` y confiaba en el secreto
+# SUPABASE_DB_HOST, que quedo apuntando a aws-0 cuando Supabase movio el
+# pooler del proyecto a aws-1 el 2026-11-27. Ahora la conexion se descubre
+# en tiempo de ejecucion, igual que en la copia de seguridad.
+#
+# Importa que esto funcione: si la base se pausa, la web deja de responder.
+
 on:
   schedule:
     - cron: '17 9 */4 * *'
@@ -13,9 +24,9 @@ on:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
-      - name: Install psql + rclone
+      - name: Instalar cliente de Postgres
         run: |
           set -euo pipefail
           sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
@@ -27,13 +38,75 @@ jobs:
             sudo apt-get install -y -qq postgresql-client-16 || \
             sudo apt-get install -y -qq postgresql-client-15
 
-      - name: Ping the database
+      - name: Despertar la base de datos
         env:
-          PGHOST: ${{ secrets.SUPABASE_DB_HOST }}
-          PGPORT: '5432'
-          PGUSER: ${{ secrets.SUPABASE_DB_USER }}
+          HOST_SECRETO: ${{ secrets.SUPABASE_DB_HOST }}
+          USER_SECRETO: ${{ secrets.SUPABASE_DB_USER }}
           PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
-          PGDATABASE: postgres
-          PGSSLMODE: require
+          SRK: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
-          psql -At -c "SELECT 'keepalive ok at ' || now()::text"
+          set -uo pipefail
+
+          if [ -z "${PGPASSWORD:-}" ]; then
+            echo "El secreto SUPABASE_DB_PASSWORD esta vacio."
+            exit 1
+          fi
+
+          # Referencia del proyecto, sacada del payload del JWT de service_role.
+          # Sin jq a proposito: de aqui sale el usuario `postgres.<ref>`, el
+          # candidato con mas posibilidades, y no debe depender de que una
+          # herramienta externa este instalada.
+          REF=""
+          if [ -n "${SRK:-}" ]; then
+            P=$(printf '%s' "$SRK" | cut -d. -f2 | tr '_-' '/+')
+            case $(( ${#P} % 4 )) in
+              2) P="$P==" ;;
+              3) P="$P=" ;;
+            esac
+            REF=$(printf '%s' "$P" | base64 -d 2>/dev/null \
+                  | sed -n 's/.*"ref"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+          fi
+
+          HOSTS="${HOST_SECRETO:-}"
+          for h in aws-1-us-east-1.pooler.supabase.com aws-0-us-east-1.pooler.supabase.com; do
+            case " $HOSTS " in *" $h "*) ;; *) HOSTS="$HOSTS $h" ;; esac
+          done
+          USERS="${USER_SECRETO:-}"
+          for u in "postgres.$REF" postgres; do
+            [ "$u" = "postgres." ] && continue
+            case " $USERS " in *" $u "*) ;; *) USERS="$USERS $u" ;; esac
+          done
+
+          export PGDATABASE=postgres PGSSLMODE=require PGCONNECT_TIMEOUT=10
+          # Para un simple ping da igual el modo del pooler, asi que se
+          # prueba el 6543 primero: es el que Supabase reporta hoy.
+          for port in 6543 5432; do
+            for host in $HOSTS; do
+              [ -z "$host" ] && continue
+              for user in $USERS; do
+                [ -z "$user" ] && continue
+                if SALIDA=$(PGHOST="$host" PGPORT="$port" PGUSER="$user" \
+                     psql -At -c "SELECT 'keepalive ok at ' || now()::text" 2>/tmp/psql.err); then
+                  echo "$SALIDA"
+                  echo "Conectado por $host:$port como $user"
+                  if [ "$host" != "${HOST_SECRETO:-}" ]; then
+                    echo "OJO: el secreto SUPABASE_DB_HOST no es el host que funciona."
+                    echo "Conviene corregirlo a: $host"
+                  fi
+                  exit 0
+                fi
+                MOTIVO="motivo no reconocido"
+                if   grep -qi 'tenant or user not found' /tmp/psql.err; then MOTIVO="host o usuario incorrectos"
+                elif grep -qi 'password authentication failed' /tmp/psql.err; then MOTIVO="CONTRASENA INCORRECTA"
+                elif grep -qi 'timeout expired\|could not connect\|could not translate' /tmp/psql.err; then MOTIVO="sin ruta de red"
+                fi
+                echo "  fallo   $host:$port  usuario=$user  -> $MOTIVO"
+              done
+            done
+          done
+
+          echo
+          echo "No se pudo despertar la base por ninguna combinacion."
+          echo "Si esto sigue fallando 7 dias, Supabase pausara el proyecto"
+          echo "y la web dejara de responder."
+          exit 1
