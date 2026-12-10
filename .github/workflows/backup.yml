@@ -566,14 +566,36 @@ jobs:
           Primero mirar el paso 'Resolver la conexion a Postgres' del registro:
           dice que combinacion de host, puerto y usuario se probo y por que
           fallo cada una."
+          # El aviso NO puede fingir que funciono. En el run #188 este paso
+          # dio "success" mientras el aviso se perdia, porque el repositorio
+          # de copias tenia las incidencias deshabilitadas y el `exit 0` del
+          # final se lo tragaba. Un canal de avisos que falla en silencio es
+          # peor que no tener canal: da una falsa sensacion de cobertura.
+          ENTREGADO=no
           ABIERTA=$(gh issue list --repo "$REPO" --state open \
-            --search "Copia de seguridad fallida in:title" --json number --jq '.[0].number')
+            --search "Copia de seguridad fallida in:title" --json number --jq '.[0].number' 2>/tmp/gh.err)
           if [ -n "$ABIERTA" ]; then
-            gh issue comment "$ABIERTA" --repo "$REPO" --body "$CUERPO" \
-              && echo "Comentado en la incidencia #$ABIERTA"
+            if gh issue comment "$ABIERTA" --repo "$REPO" --body "$CUERPO" >/dev/null 2>>/tmp/gh.err; then
+              echo "Aviso entregado: comentario en la incidencia #$ABIERTA"
+              ENTREGADO=si
+            fi
           else
-            gh issue create --repo "$REPO" \
-              --title "Copia de seguridad fallida" \
-              --body "$CUERPO" && echo "Incidencia abierta"
+            if gh issue create --repo "$REPO" \
+                 --title "Copia de seguridad fallida" \
+                 --body "$CUERPO" >/dev/null 2>>/tmp/gh.err; then
+              echo "Aviso entregado: incidencia nueva abierta"
+              ENTREGADO=si
+            fi
           fi
+
+          if [ "$ENTREGADO" = "no" ]; then
+            echo "::warning title=Aviso no entregado::La copia fallo y el aviso tampoco salio. Nadie va a enterarse por correo."
+            echo "No se pudo avisar en $REPO. Motivo segun gh:"
+            sed 's/^/    /' /tmp/gh.err 2>/dev/null | head -5
+            echo "Comprobar que el repositorio tiene las incidencias habilitadas"
+            echo "(Settings > General > Features > Issues) y que BACKUP_REPO_PAT"
+            echo "tiene permiso de issues sobre el."
+          fi
+          # Se sale con 0 a proposito: el run ya esta en fallo por el paso de
+          # verdad, y no conviene tapar esa causa con la del aviso.
           exit 0
