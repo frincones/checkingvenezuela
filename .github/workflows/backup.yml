@@ -2,26 +2,35 @@ name: Backup
 
 # CADENCIA (revisada el 2026-12-10)
 # ---------------------------------
-# Antes: base todos los dias + Storage los domingos. 0,93 GB/mes de egress.
+# Antes: base todos los dias + Storage los domingos.
 # Ahora: todo los DOMINGOS, y Storage solo el primer domingo de cada mes.
 #
-#   semanal  (domingos)            base + usuarios + Vercel   ~3,4 MB
-#   mensual  (1er domingo del mes) lo anterior MAS Storage     ~198 MB
+#   semanal  (domingos)            base + usuarios + Vercel   ~11 MB
+#   mensual  (1er domingo del mes) lo anterior MAS Storage     +201 MB
 #
-# Cuenta: 4,3 x 3,4 MB + 1 x 198,3 MB = ~213 MB/mes, el 3,8% de la cuota de
+# Cifras MEDIDAS en el run #190 del 2026-12-10, no estimadas:
+#   esquema 288 KB | datos 11 MB | Storage 201 MB | cifrada 201 MB
+#   Storage por bucket: cms-images 103 MB, email-attachments 58 MB,
+#   documents 42 MB, chatbot-kb 4 KB.
+#
+# Cuenta: 4,3 x 11 MB + 1 x 201 MB = ~248 MB/mes, el 4,5% de la cuota de
 # 5,5 GB del plan Free. Antes era el 17%.
 #
+# OJO: REVERTIR.md daba 3,4 MB para el volcado, medido el 2026-12-08. El
+# valor real es 11 MB. La diferencia no cambia la decision (sigue siendo
+# calderilla al lado de Storage) pero conviene no arrastrar el numero viejo.
+#
 # POR QUE NO SE DILATO MAS
-# El coste esta casi todo en Storage, no en la base: la base son 3,4 MB por
-# pasada. Pasar Storage de semanal a mensual es lo que baja el consumo de
-# 0,93 GB a 0,21 GB. Dilatar ademas la base ahorraria 12 MB al mes (el 0,2%
-# de la cuota) a cambio de perder hasta un mes de leads, cotizaciones y
-# correos en lugar de una semana. No merece la pena.
+# El coste esta casi todo en Storage, no en la base. Pasar Storage de semanal
+# a mensual es lo que baja el consumo del 17% al 4,5%. Dilatar ademas la base
+# a mensual ahorraria 38 MB al mes (el 0,7% de la cuota) a cambio de perder
+# hasta un mes de leads, cotizaciones y correos en lugar de una semana.
+# No merece la pena.
 #
 # CONTRAPARTIDA QUE HAY QUE TENER PRESENTE
 # Con cadencia semanal se pueden perder hasta 7 dias de datos. Si eso llega a
 # ser inaceptable, la linea a cambiar es el cron: '37 5 * * *' lo devuelve a
-# diario y cuesta 87 MB/mes mas (del 3,8% al 5,5% de la cuota).
+# diario y cuesta 283 MB/mes mas (del 4,5% al 9,7% de la cuota).
 #
 # Disparadores: cron semanal, boton manual (Actions) y repository_dispatch
 # para un sistema externo como cron-job.org.
@@ -312,69 +321,6 @@ jobs:
           echo "Usuarios copiados: $(jq '.users | length' "$OUT")"
           du -h "$OUT"
 
-      # ------------------------------------------------------------------
-      # Hasta ahora el workflow subia lo que hubiera salido del volcado sin
-      # mirarlo. Un volcado truncado o vacio se habria guardado como copia
-      # buena y nadie se habria enterado hasta el dia de restaurar. Estas
-      # comprobaciones paran la ejecucion antes de subir nada.
-      # ------------------------------------------------------------------
-      - name: Comprobar que la copia sirve para restaurar
-        run: |
-          set -euo pipefail
-          FALLOS=0
-          aviso() { echo "  FALLA  $1"; FALLOS=$((FALLOS+1)); }
-          bien()  { echo "  ok     $1"; }
-
-          # 1. El esquema tiene estructura de verdad.
-          TABLAS=$(grep -c '^CREATE TABLE' "out/db/schema-$STAMP.sql" || true)
-          if [ "$TABLAS" -ge 40 ]; then bien "esquema con $TABLAS CREATE TABLE"
-          else aviso "el esquema solo tiene $TABLAS CREATE TABLE (se esperaban 40 o mas)"; fi
-
-          # 2. El archivo de datos es un volcado valido y legible.
-          if pg_restore --list "out/db/data-$STAMP.dump" > /tmp/toc.txt 2>/tmp/toc.err; then
-            bien "pg_restore --list abre el volcado sin errores"
-          else
-            aviso "pg_restore no puede leer el volcado: $(head -2 /tmp/toc.err | tr '\n' ' ')"
-          fi
-
-          # 3. Las tablas que de verdad duelen llevan datos dentro.
-          CRITICAS="leads quotations vouchers emails profiles tourism_providers destinations blog_posts mailboxes service_inventory"
-          for t in $CRITICAS; do
-            if grep -qE "TABLE DATA public $t( |$)" /tmp/toc.txt; then bien "datos de $t presentes"
-            else aviso "FALTAN los datos de la tabla $t"; fi
-          done
-
-          # 4. Los usuarios estan y el JSON es valido.
-          # Con python3, no con jq, para poder distinguir "cero usuarios" de
-          # "el archivo no se puede leer": son averias distintas y la segunda
-          # no debe disfrazarse de la primera.
-          USUARIOS=$(python3 -c \
-            "import json,sys; print(len(json.load(open(sys.argv[1],encoding='utf-8'))['users']))" \
-            "out/db/auth-users-$STAMP.json" 2>/dev/null || echo ilegible)
-          if [ "$USUARIOS" = "ilegible" ]; then
-            aviso "el JSON de usuarios de auth no se puede leer o no tiene la clave 'users'"
-          elif [ "$USUARIOS" -ge 1 ]; then
-            bien "$USUARIOS usuarios de auth copiados"
-          else
-            aviso "el JSON de usuarios es valido pero esta vacio"
-          fi
-
-          # 5. Si tocaba Storage, tiene que haber bajado algo.
-          if [ "$STORAGE" = "yes" ]; then
-            BYTES=$(du -sb out/storage/ | cut -f1)
-            if [ "$BYTES" -ge 1000000 ]; then bien "Storage: $(du -sh out/storage/ | cut -f1)"
-            else aviso "Storage solo trajo $BYTES bytes; se esperaban del orden de 198 MB"; fi
-          else
-            bien "Storage no tocaba en esta pasada"
-          fi
-
-          echo
-          if [ "$FALLOS" -gt 0 ]; then
-            echo "$FALLOS comprobacion(es) fallidas: NO se sube una copia que no sirve."
-            exit 1
-          fi
-          echo "La copia esta completa y es restaurable."
-
       - name: Configurar rclone para el S3 de Supabase
         if: env.STORAGE == 'yes'
         run: |
@@ -464,6 +410,76 @@ jobs:
 
           ls -la "$GITHUB_WORKSPACE/out/vercel/" || true
 
+      # ------------------------------------------------------------------
+      # Hasta ahora el workflow subia lo que hubiera salido del volcado sin
+      # mirarlo. Un volcado truncado o vacio se habria guardado como copia
+      # buena y nadie se habria enterado hasta el dia de restaurar. Estas
+      # comprobaciones paran la ejecucion antes de subir nada.
+      #
+      # ESTE PASO VA JUSTO ANTES DE EMPAQUETAR, Y NO ANTES. No moverlo
+      # arriba: comprueba `out/storage/`, que no existe hasta que corre la
+      # sincronizacion de Storage. En el run #189 estaba colocado antes de
+      # esa sincronizacion y tumbo una copia que era correcta, avisando de
+      # "Storage solo trajo 0 bytes" cuando lo unico que pasaba es que
+      # todavia no le habia tocado el turno.
+      # ------------------------------------------------------------------
+      - name: Comprobar que la copia sirve para restaurar
+        run: |
+          set -euo pipefail
+          FALLOS=0
+          aviso() { echo "  FALLA  $1"; FALLOS=$((FALLOS+1)); }
+          bien()  { echo "  ok     $1"; }
+
+          # 1. El esquema tiene estructura de verdad.
+          TABLAS=$(grep -c '^CREATE TABLE' "out/db/schema-$STAMP.sql" || true)
+          if [ "$TABLAS" -ge 40 ]; then bien "esquema con $TABLAS CREATE TABLE"
+          else aviso "el esquema solo tiene $TABLAS CREATE TABLE (se esperaban 40 o mas)"; fi
+
+          # 2. El archivo de datos es un volcado valido y legible.
+          if pg_restore --list "out/db/data-$STAMP.dump" > /tmp/toc.txt 2>/tmp/toc.err; then
+            bien "pg_restore --list abre el volcado sin errores"
+          else
+            aviso "pg_restore no puede leer el volcado: $(head -2 /tmp/toc.err | tr '\n' ' ')"
+          fi
+
+          # 3. Las tablas que de verdad duelen llevan datos dentro.
+          CRITICAS="leads quotations vouchers emails profiles tourism_providers destinations blog_posts mailboxes service_inventory"
+          for t in $CRITICAS; do
+            if grep -qE "TABLE DATA public $t( |$)" /tmp/toc.txt; then bien "datos de $t presentes"
+            else aviso "FALTAN los datos de la tabla $t"; fi
+          done
+
+          # 4. Los usuarios estan y el JSON es valido.
+          # Con python3, no con jq, para poder distinguir "cero usuarios" de
+          # "el archivo no se puede leer": son averias distintas y la segunda
+          # no debe disfrazarse de la primera.
+          USUARIOS=$(python3 -c \
+            "import json,sys; print(len(json.load(open(sys.argv[1],encoding='utf-8'))['users']))" \
+            "out/db/auth-users-$STAMP.json" 2>/dev/null || echo ilegible)
+          if [ "$USUARIOS" = "ilegible" ]; then
+            aviso "el JSON de usuarios de auth no se puede leer o no tiene la clave 'users'"
+          elif [ "$USUARIOS" -ge 1 ]; then
+            bien "$USUARIOS usuarios de auth copiados"
+          else
+            aviso "el JSON de usuarios es valido pero esta vacio"
+          fi
+
+          # 5. Si tocaba Storage, tiene que haber bajado algo.
+          if [ "$STORAGE" = "yes" ]; then
+            BYTES=$(du -sb out/storage/ | cut -f1)
+            if [ "$BYTES" -ge 1000000 ]; then bien "Storage: $(du -sh out/storage/ | cut -f1)"
+            else aviso "Storage solo trajo $BYTES bytes; se esperaban del orden de 198 MB"; fi
+          else
+            bien "Storage no tocaba en esta pasada"
+          fi
+
+          echo
+          if [ "$FALLOS" -gt 0 ]; then
+            echo "$FALLOS comprobacion(es) fallidas: NO se sube una copia que no sirve."
+            exit 1
+          fi
+          echo "La copia esta completa y es restaurable."
+
       - name: Empaquetar y cifrar con age
         env:
           AGE_PUB: ${{ secrets.AGE_PUBLIC_KEY }}
@@ -550,14 +566,36 @@ jobs:
           Primero mirar el paso 'Resolver la conexion a Postgres' del registro:
           dice que combinacion de host, puerto y usuario se probo y por que
           fallo cada una."
+          # El aviso NO puede fingir que funciono. En el run #188 este paso
+          # dio "success" mientras el aviso se perdia, porque el repositorio
+          # de copias tenia las incidencias deshabilitadas y el `exit 0` del
+          # final se lo tragaba. Un canal de avisos que falla en silencio es
+          # peor que no tener canal: da una falsa sensacion de cobertura.
+          ENTREGADO=no
           ABIERTA=$(gh issue list --repo "$REPO" --state open \
-            --search "Copia de seguridad fallida in:title" --json number --jq '.[0].number')
+            --search "Copia de seguridad fallida in:title" --json number --jq '.[0].number' 2>/tmp/gh.err)
           if [ -n "$ABIERTA" ]; then
-            gh issue comment "$ABIERTA" --repo "$REPO" --body "$CUERPO" \
-              && echo "Comentado en la incidencia #$ABIERTA"
+            if gh issue comment "$ABIERTA" --repo "$REPO" --body "$CUERPO" >/dev/null 2>>/tmp/gh.err; then
+              echo "Aviso entregado: comentario en la incidencia #$ABIERTA"
+              ENTREGADO=si
+            fi
           else
-            gh issue create --repo "$REPO" \
-              --title "Copia de seguridad fallida" \
-              --body "$CUERPO" && echo "Incidencia abierta"
+            if gh issue create --repo "$REPO" \
+                 --title "Copia de seguridad fallida" \
+                 --body "$CUERPO" >/dev/null 2>>/tmp/gh.err; then
+              echo "Aviso entregado: incidencia nueva abierta"
+              ENTREGADO=si
+            fi
           fi
+
+          if [ "$ENTREGADO" = "no" ]; then
+            echo "::warning title=Aviso no entregado::La copia fallo y el aviso tampoco salio. Nadie va a enterarse por correo."
+            echo "No se pudo avisar en $REPO. Motivo segun gh:"
+            sed 's/^/    /' /tmp/gh.err 2>/dev/null | head -5
+            echo "Comprobar que el repositorio tiene las incidencias habilitadas"
+            echo "(Settings > General > Features > Issues) y que BACKUP_REPO_PAT"
+            echo "tiene permiso de issues sobre el."
+          fi
+          # Se sale con 0 a proposito: el run ya esta en fallo por el paso de
+          # verdad, y no conviene tapar esa causa con la del aviso.
           exit 0
