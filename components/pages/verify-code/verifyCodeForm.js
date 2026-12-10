@@ -3,7 +3,6 @@ import { Input } from "@/components/local-ui/input";
 import { Button } from "@/components/ui/button";
 import { ErrorMessage } from "@/components/local-ui/errorMessage";
 import { SuccessMessage } from "@/components/local-ui/successMessage";
-import { AuthenticateWith } from "@/components/local-ui/authenticateWith";
 import { resendCodeAction } from "@/lib/actions";
 import { useState, useEffect, useRef } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
@@ -103,7 +102,6 @@ export function VerifyCodeForm() {
           Verify
         </Button>
       </form>
-      <AuthenticateWith message={"Or login with"} />
     </div>
   );
 }

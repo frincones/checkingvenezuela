@@ -2,7 +2,6 @@
 import { Input } from "@/components/local-ui/input";
 import { Button } from "@/components/ui/button";
 import Link from "next/link";
-import { AuthenticateWith } from "@/components/local-ui/authenticateWith";
 import { SuccessMessage } from "@/components/local-ui/successMessage";
 import { ErrorMessage } from "@/components/local-ui/errorMessage";
 import { authenticateAction } from "@/lib/actions";
@@ -71,7 +70,6 @@ export function LoginForm({ className }) {
           </Link>
         </div>
       </form>
-      <AuthenticateWith message={"Or Login With"} />
     </div>
   );
 }
