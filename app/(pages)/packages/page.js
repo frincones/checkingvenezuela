@@ -1,6 +1,10 @@
 import { PackagesList } from "@/components/pages/packages/sections/PackagesList";
 import { PackagesHeader } from "@/components/pages/packages/sections/PackagesHeader";
 import { FeaturedPackages } from "@/components/pages/packages/sections/FeaturedPackages";
+import {
+  BannersHero,
+  BannersSection,
+} from "@/components/pages/home/sections/BannersSection";
 
 export const metadata = {
   title: "Travel Packages | Venezuela Voyages",
@@ -19,8 +23,15 @@ export default async function PackagesPage() {
       <PackagesHeader />
 
       <main className="mx-auto mb-10 w-[90%] space-y-10 md:mb-20 md:space-y-20">
+        {/* El banner no puede ir encima de PackagesHeader: ese encabezado es
+            el hero propio de la pagina (500 px) y lo empujaria. Va aqui, como
+            primer hijo del main, que ya aporta la separacion con space-y. */}
+        <BannersHero page="packages" className="pt-10" />
+
         <FeaturedPackages />
         <PackagesList />
+
+        <BannersSection page="packages" />
       </main>
     </>
   );

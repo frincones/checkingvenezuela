@@ -4,8 +4,33 @@ import { useState, useEffect } from "react";
 import { useRouter, useParams } from "next/navigation";
 import Link from "next/link";
 import { ImageUpload } from "@/components/cms/ImageUpload";
+import { SelectorPaginas } from "@/components/cms/SelectorPaginas";
+import { PAGINAS_POR_DEFECTO } from "@/lib/banners/pages";
 
 const inputCls = "mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary text-sm";
+
+/**
+ * Convierte el instante que guarda Postgres (TIMESTAMPTZ, siempre UTC) al
+ * formato que espera un `<input type="datetime-local">`, que es hora LOCAL sin
+ * zona.
+ *
+ * Antes esto era `b.starts_at.slice(0, 16)`, que metia la hora UTC cruda en el
+ * input. El input la interpretaba como local, y al guardar
+ * `new Date(valor).toISOString()` la volvia a convertir de local a UTC: cada
+ * guardado corria la vigencia una zona horaria entera (4 h en Venezuela),
+ * incluso si no se tocaba el campo. Tres guardados, 12 horas.
+ *
+ * El camino de vuelta (local -> UTC al guardar) ya era correcto y no se toca.
+ */
+function aInputLocal(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  // Se desplaza el instante por el offset local para que `toISOString()`
+  // escupa los digitos de la hora local en vez de los de UTC.
+  const desplazado = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
+  return desplazado.toISOString().slice(0, 16);
+}
 
 export default function EditBannerPage() {
   const { id } = useParams();
@@ -26,6 +51,7 @@ export default function EditBannerPage() {
     is_active: true,
     starts_at: "",
     ends_at: "",
+    pages: PAGINAS_POR_DEFECTO,
   });
 
   useEffect(() => {
@@ -46,8 +72,13 @@ export default function EditBannerPage() {
           background_color: b.background_color || "#0A1A44",
           display_order: b.display_order || 0,
           is_active: b.is_active !== undefined ? b.is_active : true,
-          starts_at: b.starts_at ? b.starts_at.slice(0, 16) : "",
-          ends_at: b.ends_at ? b.ends_at.slice(0, 16) : "",
+          starts_at: aInputLocal(b.starts_at),
+          ends_at: aInputLocal(b.ends_at),
+          // Este `setFormData` reemplaza el estado ENTERO, no hace spread
+          // sobre el anterior. Sin esta linea, `formData.pages` quedaria
+          // undefined al cargar cualquier banner y el selector de paginas
+          // reventaria al llamar a `.includes()`.
+          pages: Array.isArray(b.pages) ? b.pages : PAGINAS_POR_DEFECTO,
         });
       } catch (err) { setError("Error al cargar banner"); }
       finally { setLoading(false); }
@@ -150,6 +181,11 @@ export default function EditBannerPage() {
               <label className="block text-sm font-medium text-gray-700">Fin de vigencia</label>
               <input type="datetime-local" name="ends_at" value={formData.ends_at} onChange={handleChange} className={inputCls} />
             </div>
+            <SelectorPaginas
+              valor={formData.pages}
+              position={formData.position}
+              onChange={(pages) => setFormData((prev) => ({ ...prev, pages }))}
+            />
             <div className="flex items-center gap-2 md:col-span-2">
               <input type="checkbox" name="is_active" id="is_active" checked={formData.is_active} onChange={handleChange} className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary" />
               <label htmlFor="is_active" className="text-sm font-medium text-gray-700">Banner activo</label>

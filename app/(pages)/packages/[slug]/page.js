@@ -14,6 +14,10 @@ import { createClient } from "@/lib/db/supabase/server";
 import { createAdminClient } from "@/lib/db/supabase/server";
 import { findPackageBySlug } from "@/lib/packages/slug";
 import {
+  BannersHero,
+  BannersSection,
+} from "@/components/pages/home/sections/BannersSection";
+import {
   Calendar,
   MapPin,
   Users,
@@ -83,6 +87,12 @@ export default async function PackageDetailPage({ params }) {
   return (
     <main className="mx-auto mb-[90px] mt-10 w-[90%]">
       <BreadcrumbUI />
+
+      {/* Banner promocional del detalle. Su alcance (`package_detail`) nace
+          SIN marcar en el CMS: aqui la persona ya eligio un paquete y un
+          banner compite con el boton de reservar. La opcion existe, pero hay
+          que encenderla a mano. En /packages/<slug>/book no se inserta nada. */}
+      <BannersHero page="package_detail" className="mt-6" />
 
       {/* Header Section */}
       <div className="my-[40px] flex flex-col items-start justify-between gap-5 lg:flex-row lg:items-center">
@@ -225,6 +235,8 @@ export default async function PackageDetailPage({ params }) {
           displayPrice={displayPrice}
         />
       </div>
+
+      <BannersSection page="package_detail" className="mt-12" />
     </main>
   );
 }
