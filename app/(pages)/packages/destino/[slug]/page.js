@@ -8,6 +8,10 @@ import { PackageCard } from "@/components/pages/packages/components/PackageCard"
 import { createAdminClient } from "@/lib/db/supabase/server";
 import { canonicalUrl } from "@/lib/utils/canonicalUrl";
 import { MapPin, Package, ArrowLeft } from "lucide-react";
+import {
+  BannersHero,
+  BannersSection,
+} from "@/components/pages/home/sections/BannersSection";
 
 async function getDestinationBySlug(slug) {
   const adminClient = createAdminClient();
@@ -151,6 +155,10 @@ export default async function PackagesByDestinationPage({ params }) {
           </div>
         </div>
 
+        {/* Banner promocional. Va despues de la fila de breadcrumb y
+            compartir para no separar el encabezado de su navegacion. */}
+        <BannersHero page="packages" className="mb-10" />
+
         {/* Destination description */}
         {destination.description && (
           <div className="mb-10 rounded-lg border border-gray-100 bg-gray-50/50 p-6">
@@ -201,6 +209,11 @@ export default async function PackagesByDestinationPage({ params }) {
             </div>
           </section>
         )}
+
+        {/* FUERA del ternario a proposito: asi el banner tambien sale cuando
+            el destino no tiene paquetes y se muestra "Coming soon", que es
+            justo cuando mas falta hace darle a la persona a donde ir. */}
+        <BannersSection page="packages" className="mt-12" />
       </main>
     </>
   );
