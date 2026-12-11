@@ -4,6 +4,8 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { ImageUpload } from "@/components/cms/ImageUpload";
+import { SelectorPaginas } from "@/components/cms/SelectorPaginas";
+import { PAGINAS_POR_DEFECTO } from "@/lib/banners/pages";
 
 const inputCls = "mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary text-sm";
 
@@ -24,6 +26,7 @@ export default function NewBannerPage() {
     is_active: true,
     starts_at: "",
     ends_at: "",
+    pages: PAGINAS_POR_DEFECTO,
   });
 
   function handleChange(e) {
@@ -119,6 +122,11 @@ export default function NewBannerPage() {
               <label className="block text-sm font-medium text-gray-700">Fin de vigencia</label>
               <input type="datetime-local" name="ends_at" value={formData.ends_at} onChange={handleChange} className={inputCls} />
             </div>
+            <SelectorPaginas
+              valor={formData.pages}
+              position={formData.position}
+              onChange={(pages) => setFormData((prev) => ({ ...prev, pages }))}
+            />
             <div className="flex items-center gap-2 md:col-span-2">
               <input type="checkbox" name="is_active" id="is_active" checked={formData.is_active} onChange={handleChange} className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary" />
               <label htmlFor="is_active" className="text-sm font-medium text-gray-700">Banner activo</label>

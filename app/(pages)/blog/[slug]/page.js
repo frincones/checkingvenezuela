@@ -6,6 +6,10 @@ import { Calendar, Tag, ArrowLeft, ChevronRight, Clock } from "lucide-react";
 import ShareButtons from "./ShareButtons";
 import { DualCTA } from "@/components/ui/DualCTA";
 import { categoryLabel } from "@/lib/blogCategories";
+import {
+  BannersHero,
+  BannersSection,
+} from "@/components/pages/home/sections/BannersSection";
 
 // Normaliza un slug removiendo tildes, pasando a minúsculas y dejando solo a-z0-9-
 function normalizeSlug(s) {
@@ -131,6 +135,10 @@ export default async function BlogPostPage(props) {
   return (
     <main className="min-h-screen bg-gray-50/50">
       <article className="mx-auto w-[92%] max-w-4xl pb-16 pt-8 md:pb-20">
+        {/* Banner promocional del blog. No pinta nada si no hay banners
+            activos con `blog` entre sus paginas. */}
+        <BannersHero page="blog" className="mb-8" />
+
         {/* Breadcrumb */}
         <nav className="mb-6 flex flex-wrap items-center gap-1.5 text-sm text-gray-400">
           <Link href="/blog" className="transition-colors hover:text-[#0A1A44]">
@@ -294,6 +302,9 @@ export default async function BlogPostPage(props) {
             />
           </div>
         </div>
+
+        {/* Banner de cierre del articulo */}
+        <BannersSection page="blog" className="mt-12" />
       </article>
 
       {/* Related posts */}

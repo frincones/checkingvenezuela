@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
-import { revalidatePath } from "next/cache";
 import { createClient, createAdminClient } from "@/lib/db/supabase/server";
+import { limpiarPages } from "@/lib/banners/pages";
+import { revalidarBanners } from "@/lib/banners/revalidar";
 
 export async function GET(request) {
   try {
@@ -58,15 +59,19 @@ export async function POST(request) {
         is_active: body.is_active !== undefined ? body.is_active : true,
         starts_at: body.starts_at || null,
         ends_at: body.ends_at || null,
+        // `limpiarPages` nunca devuelve null ni [] : null violaria el NOT NULL
+        // de la columna y [] lo rechaza el CHECK. Ante un body sin `pages`
+        // cae a ["home"], el comportamiento previo a esta columna.
+        pages: limpiarPages(body.pages),
       })
       .select()
       .single();
 
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    // Invalida la cache de las paginas que muestran banners (aparecen en la home y en la barra lateral).
+    // Invalida la cache de las paginas que muestran banners.
     // Sin esto, una edicion en el CMS no se veria hasta que expirase
     // el TTL de la pagina, y el editor creeria que no se guardo.
-    revalidatePath("/");
+    revalidarBanners();
     return NextResponse.json({ data }, { status: 201 });
   } catch (err) {
     return NextResponse.json({ error: "Error interno" }, { status: 500 });

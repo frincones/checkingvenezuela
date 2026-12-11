@@ -106,7 +106,7 @@ export default async function HomePage() {
 
       <main className="mx-auto mb-10 w-[90%] space-y-10 pt-10 md:mb-20 md:space-y-20 md:pt-16">
         {/* Banners tipo Hero: carousel horizontal */}
-        <BannersHero />
+        <BannersHero page="home" />
 
         {/* Paquetes Turísticos Destacados */}
         <FeaturedPackages />
@@ -126,7 +126,7 @@ export default async function HomePage() {
         {/* <PopularHotelDestinations /> */}
 
         {/* Banners tipo Sección: promocionales dentro del contenido */}
-        <BannersSection />
+        <BannersSection page="home" />
 
         {/* HU-003: Catálogo de Servicios */}
         <ServicesSection />
